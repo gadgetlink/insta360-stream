@@ -1,0 +1,22 @@
+[package]
+name = "insta360-stream"
+version = "0.1.0"
+edition = "2024"
+description = "Wireless live preview from an Insta360 X5 (unofficial port-6666 protocol)"
+
+# Dependencies of the library itself – keep these minimal, every project
+# that uses this crate inherits them.
+[dependencies]
+bytes = "1.12.2"
+futures = { version = "0.3.34", default-features = false, features = ["std"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["net", "rt", "sync", "time", "macros"] }
+tokio-util = { version = "0.7.20", features = ["codec"] }
+tracing = "0.1.44"
+
+# Only for examples/ and tests – not pulled in by users of the library.
+[dev-dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+tokio = { version = "1.54.2", features = ["full"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

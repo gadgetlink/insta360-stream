@@ -1,0 +1,4 @@
+/target
+
+# local secrets (e.g. INSTA360_WIFI_PASSWORD)
+.env
