@@ -35,8 +35,8 @@ pub enum Error {
     #[error("failed to run nmcli (is NetworkManager installed?): {0}")]
     NmcliMissing(#[source] std::io::Error),
     /// `nmcli` ran but reported an error, e.g. wrong password or network not
-    /// in range. `args` is the command line, `stderr` the error text of
-    /// `nmcli`.
+    /// in range. `args` is the command line with the password replaced by
+    /// `***`, `stderr` the error text of `nmcli`.
     #[error("nmcli {args} failed: {stderr}")]
     NmcliFailed { args: String, stderr: String },
     /// [`connect`] was called without an SSID and no network that looks like
@@ -64,7 +64,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Errors: [`Error::NmcliMissing`] if `nmcli` cannot be started,
 /// [`Error::NmcliFailed`] if it exits with an error code.
 fn nmcli(args: &[&str]) -> Result<String> {
-    debug!("nmcli {}", args.join(" "));
+    debug!("nmcli {}", display_args(args));
     let out = Command::new("nmcli")
         .args(args)
         .env("LC_ALL", "C") // stable, untranslated output ("yes"/"no")
@@ -72,13 +72,36 @@ fn nmcli(args: &[&str]) -> Result<String> {
         .map_err(Error::NmcliMissing)?;
     if !out.status.success() {
         return Err(Error::NmcliFailed {
-            args: args.join(" "),
+            args: display_args(args),
             stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
         });
     }
     // `from_utf8_lossy` replaces invalid UTF-8 (possible in SSIDs) with �
     // instead of failing.
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Joins `nmcli` arguments into one line for logs and error messages, with
+/// the password replaced by `***`.
+///
+/// Every argument that follows an argument `password` is hidden. If the SSID
+/// itself is `password`, the keyword after it is hidden as well; that is
+/// harmless, while guessing which of the two is the keyword could reveal the
+/// real password.
+///
+/// Example: `["connect", "X5", "password", "secret"]` →
+/// `connect X5 password ***`.
+///
+/// Public only so that the tests in `tests/` can reach it.
+#[doc(hidden)]
+pub fn display_args(args: &[&str]) -> String {
+    let mut previous = "";
+    let mut shown = Vec::with_capacity(args.len());
+    for &arg in args {
+        shown.push(if previous == "password" { "***" } else { arg });
+        previous = arg;
+    }
+    shown.join(" ")
 }
 
 /// Splits one line of `nmcli -t` ("terse") output into its fields.
