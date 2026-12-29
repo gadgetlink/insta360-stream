@@ -101,7 +101,9 @@ pub fn nal_headers(data: &[u8]) -> impl Iterator<Item = (u8, u8)> + '_ {
 /// ```
 ///
 /// Because the same byte can look valid in both layouts, the checks are
-/// chosen so that they cannot confuse the two (see the comments in the code).
+/// chosen so that they do not confuse the two (see the comments in the code).
+/// Only exception: H.264 data partitions (type 2, `0x42`), which exist only in
+/// the rarely used Extended profile, can look like an H.265 SPS.
 pub fn detect_codec(data: &[u8]) -> Option<Codec> {
     for (h, h2) in nal_headers(data) {
         if h & 0x80 != 0 {
@@ -112,11 +114,12 @@ pub fn detect_codec(data: &[u8]) -> Option<Codec> {
         if h & 0x1f == 7 {
             return Some(Codec::H264);
         }
-        // H.265: type in bits 1..6 (VPS = 32, SPS = 33), second byte is
-        // layer id 0 / temporal_id_plus1 = 1, i.e. 0x01. Checking the second
-        // byte avoids
-        // confusing H.264 P slices (0x41 ...) with a VPS.
-        if matches!(h >> 1, 32 | 33) && h2 == 0x01 {
+        // H.265: 0x40 = VPS (type 32), 0x42 = SPS (type 33), both with layer
+        // id 0; second byte is layer id 0 / temporal_id_plus1 = 1, i.e. 0x01.
+        // The whole first byte is compared, not only the type bits: an H.264
+        // P slice (0x41) has the same type bits as a VPS, and its second byte
+        // can be 0x01 too.
+        if matches!(h, 0x40 | 0x42) && h2 == 0x01 {
             return Some(Codec::H265);
         }
     }
