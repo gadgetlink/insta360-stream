@@ -519,15 +519,18 @@ async fn run_connection(
                         }
                         Packet::Response { code, seq, body } => {
                             let resp = Response { code, seq, body };
-                            if let Some(reply) = pending.remove(&seq) {
+                            if code >= 0x2000 {
+                                // Notification the camera sent on its own.
+                                // Checked before `pending`: its seq may equal
+                                // that of a waiting request, but it is never
+                                // the answer to one.
+                                debug!("notification {code}: {:02x?}", &resp.body[..]);
+                                let _ = notify_tx.try_send(resp);
+                            } else if let Some(reply) = pending.remove(&seq) {
                                 // Answer to a request: hand it to the waiting
                                 // `request_raw`. If that has given up (timeout),
                                 // sending fails, which is fine.
                                 let _ = reply.send(resp);
-                            } else if code >= 0x2000 {
-                                // Notification the camera sent on its own.
-                                debug!("notification {code}: {:02x?}", &resp.body[..]);
-                                let _ = notify_tx.try_send(resp);
                             } else {
                                 // Answer to a status poll nobody waits for.
                                 trace!("response {code} for seq {seq}");

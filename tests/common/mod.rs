@@ -33,6 +33,9 @@ pub struct Behavior {
     pub reply_sync: bool,
     /// Response code for START_LIVE_STREAM.
     pub start_code: u16,
+    /// Send a notification with this code, using the seq of
+    /// START_LIVE_STREAM, before the response to that command.
+    pub notify_before_start_reply: Option<u16>,
     /// Number of video packets sent after START_LIVE_STREAM
     /// (each followed by one non-video packet).
     pub video_packets: usize,
@@ -45,6 +48,7 @@ impl Default for Behavior {
         Self {
             reply_sync: true,
             start_code: code::OK,
+            notify_before_start_reply: None,
             video_packets: 10,
             close_after_video: false,
         }
@@ -135,6 +139,11 @@ pub async fn spawn(behavior: Behavior) -> FakeCamera {
                 Packet::Response { code: c, seq, body } => {
                     let _ = tx.send(ReceivedCommand { code: c, seq, body });
                     if c == cmd::START_LIVE_STREAM {
+                        if let Some(n) = behavior.notify_before_start_reply
+                            && w.write_all(&response(n, seq)).await.is_err()
+                        {
+                            return;
+                        }
                         let mut r = w.write_all(&response(behavior.start_code, seq)).await;
                         if r.is_ok() && behavior.start_code == code::OK {
                             r = send_video(&mut w, behavior.video_packets).await;

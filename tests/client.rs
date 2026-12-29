@@ -119,6 +119,27 @@ async fn rejected_start_is_an_error() {
 }
 
 #[tokio::test]
+async fn notification_with_pending_seq_is_not_a_response() {
+    let mut fake = common::spawn(Behavior {
+        notify_before_start_reply: Some(code::NOTIFY_CAPTURE_STATUS),
+        ..Default::default()
+    })
+    .await;
+    let (cam, _stream, mut notifications) =
+        Camera::connect(fake.addr, test_config()).await.unwrap();
+
+    // The notification arrives first, but only the 200 OK is the response.
+    cam.start_live_stream(None).await.unwrap();
+
+    let start = fake.expect_command(cmd::START_LIVE_STREAM).await;
+    let n = timeout(Duration::from_secs(5), notifications.recv())
+        .await
+        .expect("no notification in time")
+        .unwrap();
+    assert_eq!((n.code, n.seq), (code::NOTIFY_CAPTURE_STATUS, start.seq));
+}
+
+#[tokio::test]
 async fn stream_ends_when_camera_disconnects() {
     let fake = common::spawn(Behavior {
         video_packets: 2,
