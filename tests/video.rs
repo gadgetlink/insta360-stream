@@ -22,6 +22,16 @@ fn detects_h265() {
 fn h264_p_slice_is_not_mistaken_for_h265_vps() {
     // 0x41 = H.264 P slice, but (0x41 >> 1) == 32 == H.265 VPS type
     assert_eq!(detect_codec(&[0, 0, 1, 0x41, 0x9a]), None);
+    // Slices starting at macroblock 127 to 254 continue with 0x01, like a VPS
+    assert_eq!(detect_codec(&[0, 0, 0, 1, 0x41, 0x01, 0xe2, 0x20]), None);
+}
+
+#[test]
+fn detects_h265_sps_without_vps() {
+    assert_eq!(
+        detect_codec(&[0, 0, 0, 1, 0x42, 0x01, 0x01]),
+        Some(Codec::H265)
+    );
 }
 
 #[test]
