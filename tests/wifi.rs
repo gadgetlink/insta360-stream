@@ -4,7 +4,10 @@ use insta360_stream::wifi::{looks_like_camera, split_terse};
 
 #[test]
 fn terse_split_handles_escaped_colons() {
-    assert_eq!(split_terse(r"70:X5 EXAM\:PLE.OSC"), vec!["70", "X5 EXAM:PLE.OSC"]);
+    assert_eq!(
+        split_terse(r"70:X5 EXAM\:PLE.OSC"),
+        vec!["70", "X5 EXAM:PLE.OSC"]
+    );
 }
 
 #[test]

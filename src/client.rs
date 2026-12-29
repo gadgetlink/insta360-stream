@@ -168,7 +168,11 @@ enum Control {
     /// `reply` is the sending end of a one-shot channel; the task stores it
     /// until the response with the matching sequence number arrives and then
     /// sends the response through it.
-    Request { code: u16, body: Bytes, reply: oneshot::Sender<Response> },
+    Request {
+        code: u16,
+        body: Bytes,
+        reply: oneshot::Sender<Response>,
+    },
     /// "A live stream is running / has stopped." While `true`, the task
     /// sends the status polls that keep the stream alive.
     SetStreaming(bool),
@@ -225,7 +229,11 @@ impl Camera {
     pub async fn connect(
         addr: impl ToSocketAddrs,
         config: Config,
-    ) -> Result<(Camera, mpsc::Receiver<StreamPacket>, mpsc::Receiver<Response>)> {
+    ) -> Result<(
+        Camera,
+        mpsc::Receiver<StreamPacket>,
+        mpsc::Receiver<Response>,
+    )> {
         // `timeout(...)` returns Err if the time ran out, otherwise the result
         // of `connect`, which is itself a Result. Hence the two `?`: the first
         // handles the timeout, the second the connection error.
@@ -248,11 +256,15 @@ impl Camera {
         // The deadline is fixed once, so other frames do not extend the wait.
         let deadline = Instant::now() + config.connect_timeout;
         loop {
-            match timeout(deadline.saturating_duration_since(Instant::now()), framed.next()).await
+            match timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                framed.next(),
+            )
+            .await
             {
                 Err(_) => return Err(Error::Timeout("sync handshake")), // time is up
-                Ok(None) => return Err(Error::Closed), // camera closed the socket
-                Ok(Some(Err(e))) => return Err(e.into()), // read / format error
+                Ok(None) => return Err(Error::Closed),                  // camera closed the socket
+                Ok(Some(Err(e))) => return Err(e.into()),               // read / format error
                 Ok(Some(Ok(Packet::Sync))) => {
                     info!("sync handshake done");
                     break;
@@ -280,7 +292,14 @@ impl Camera {
             config.stream_poll_interval,
         ));
 
-        Ok((Camera { ctrl: ctrl_tx, config }, stream_rx, notify_rx))
+        Ok((
+            Camera {
+                ctrl: ctrl_tx,
+                config,
+            },
+            stream_rx,
+            notify_rx,
+        ))
     }
 
     /// Sends a command and waits for the matching response, whatever its
@@ -301,7 +320,11 @@ impl Camera {
     pub async fn request_raw(&self, code: u16, body: impl Into<Bytes>) -> Result<Response> {
         let (reply, rx) = oneshot::channel();
         self.ctrl
-            .send(Control::Request { code, body: body.into(), reply })
+            .send(Control::Request {
+                code,
+                body: body.into(),
+                reply,
+            })
             .await
             // Sending fails only if the task has ended.
             .map_err(|_| Error::Closed)?;
@@ -320,7 +343,11 @@ impl Camera {
     pub async fn request(&self, cmd: u16, body: impl Into<Bytes>) -> Result<Response> {
         let resp = self.request_raw(cmd, body).await?;
         if resp.code != code::OK {
-            return Err(Error::Rejected { cmd, code: resp.code, body: resp.body });
+            return Err(Error::Rejected {
+                cmd,
+                code: resp.code,
+                body: resp.body,
+            });
         }
         Ok(resp)
     }
@@ -348,8 +375,14 @@ impl Camera {
         // A status query first – this mirrors the app, which never sends
         // START_LIVE_STREAM as the very first command. Its result is only
         // logged; any response code is fine.
-        let status = self.request_raw(cmd::GET_CURRENT_CAPTURE_STATUS, Bytes::new()).await?;
-        debug!("capture status: code {} body {:02x?}", status.code, &status.body[..]);
+        let status = self
+            .request_raw(cmd::GET_CURRENT_CAPTURE_STATUS, Bytes::new())
+            .await?;
+        debug!(
+            "capture status: code {} body {:02x?}",
+            status.code,
+            &status.body[..]
+        );
         sleep(COMMAND_PACING).await;
 
         // `None` → empty body (`unwrap_or_default` gives an empty Vec).
@@ -373,7 +406,10 @@ impl Camera {
     /// Stream packets already on their way may still arrive on the stream
     /// receiver afterwards.
     pub async fn stop_live_stream(&self) -> Result<()> {
-        self.ctrl.send(Control::SetStreaming(false)).await.map_err(|_| Error::Closed)?;
+        self.ctrl
+            .send(Control::SetStreaming(false))
+            .await
+            .map_err(|_| Error::Closed)?;
         self.request(cmd::STOP_LIVE_STREAM, Bytes::new()).await?;
         info!("live stream stopped");
         Ok(())

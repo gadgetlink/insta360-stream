@@ -185,7 +185,10 @@ impl std::str::FromStr for VideoResolution {
             .map(|(_, r)| *r)
             .ok_or_else(|| {
                 let names: Vec<_> = Self::ALL.iter().map(|(n, _)| *n).collect();
-                format!("unknown resolution '{s}', expected one of: {}", names.join(", "))
+                format!(
+                    "unknown resolution '{s}', expected one of: {}",
+                    names.join(", ")
+                )
             })
     }
 }

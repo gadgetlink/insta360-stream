@@ -4,12 +4,18 @@ use insta360_stream::video::{Codec, detect_codec};
 
 #[test]
 fn detects_h264() {
-    assert_eq!(detect_codec(&[0, 0, 0, 1, 0x67, 0x64, 0, 0, 1, 0x68]), Some(Codec::H264));
+    assert_eq!(
+        detect_codec(&[0, 0, 0, 1, 0x67, 0x64, 0, 0, 1, 0x68]),
+        Some(Codec::H264)
+    );
 }
 
 #[test]
 fn detects_h265() {
-    assert_eq!(detect_codec(&[0, 0, 0, 1, 0x40, 0x01, 0, 0, 1, 0x42, 1]), Some(Codec::H265));
+    assert_eq!(
+        detect_codec(&[0, 0, 0, 1, 0x40, 0x01, 0, 0, 1, 0x42, 1]),
+        Some(Codec::H265)
+    );
 }
 
 #[test]
@@ -20,7 +26,10 @@ fn h264_p_slice_is_not_mistaken_for_h265_vps() {
 
 #[test]
 fn sps_after_other_nal_units() {
-    assert_eq!(detect_codec(&[0, 0, 1, 0x09, 0xf0, 0, 0, 0, 1, 0x67, 0x64]), Some(Codec::H264));
+    assert_eq!(
+        detect_codec(&[0, 0, 1, 0x09, 0xf0, 0, 0, 0, 1, 0x67, 0x64]),
+        Some(Codec::H264)
+    );
 }
 
 #[test]

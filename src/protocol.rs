@@ -158,7 +158,11 @@ pub enum Packet {
     ///   examined later.
     /// - `data`: the payload after the 12-byte header, for video a piece of
     ///   the H.264 Annex-B stream
-    Stream { subtype: u8, header: [u8; 9], data: Bytes },
+    Stream {
+        subtype: u8,
+        header: [u8; 9],
+        data: Bytes,
+    },
     /// A frame whose type this library does not know (or one that is too
     /// short for its type). `kind` is the first type byte, `body` the whole
     /// frame without the length prefix. Kept instead of discarded so that it
@@ -178,7 +182,11 @@ impl Packet {
     /// let p = Packet::command(cmd::STOP_LIVE_STREAM, 7, Vec::new());
     /// ```
     pub fn command(code: u16, seq: u32, body: impl Into<Bytes>) -> Self {
-        Packet::Command { code, seq, body: body.into() }
+        Packet::Command {
+            code,
+            seq,
+            body: body.into(),
+        }
     }
 
     /// Reads the timestamp from the `header` of a [`Packet::Stream`].
@@ -295,12 +303,20 @@ fn parse_body(body: Bytes) -> Packet {
             let code = u16::from_le_bytes([body[3], body[4]]);
             // 24-bit sequence number, padded with a 0 byte to make a u32.
             let seq = u32::from_le_bytes([body[6], body[7], body[8], 0]);
-            Packet::Response { code, seq, body: body.slice(HEADER_LEN..) }
+            Packet::Response {
+                code,
+                seq,
+                body: body.slice(HEADER_LEN..),
+            }
         }
         TYPE_STREAM if body.len() >= HEADER_LEN => {
             let mut header = [0u8; 9];
             header.copy_from_slice(&body[3..HEADER_LEN]);
-            Packet::Stream { subtype: body[3], header, data: body.slice(HEADER_LEN..) }
+            Packet::Stream {
+                subtype: body[3],
+                header,
+                data: body.slice(HEADER_LEN..),
+            }
         }
         _ => Packet::Unknown { kind, body },
     }

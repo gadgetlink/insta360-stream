@@ -42,7 +42,12 @@ pub struct Behavior {
 
 impl Default for Behavior {
     fn default() -> Self {
-        Self { reply_sync: true, start_code: code::OK, video_packets: 10, close_after_video: false }
+        Self {
+            reply_sync: true,
+            start_code: code::OK,
+            video_packets: 10,
+            close_after_video: false,
+        }
     }
 }
 

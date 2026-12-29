@@ -37,5 +37,8 @@ fn start_live_stream_default() {
 fn resolution_from_str() {
     assert_eq!("1440x720".parse(), Ok(VideoResolution::Res1440x720P30));
     let err = "123x45".parse::<VideoResolution>().unwrap_err();
-    assert!(err.contains("1920x960"), "error should list valid values: {err}");
+    assert!(
+        err.contains("1920x960"),
+        "error should list valid values: {err}"
+    );
 }

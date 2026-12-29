@@ -95,35 +95,44 @@ async fn main() -> Result<()> {
         let password = args.password.clone().context(
             "--wifi needs the hotspot password: pass --password or set INSTA360_WIFI_PASSWORD",
         )?;
-        tokio::task::spawn_blocking(move || wifi::connect(ssid.as_deref(), &password))
-            .await??;
+        tokio::task::spawn_blocking(move || wifi::connect(ssid.as_deref(), &password)).await??;
         // DHCP needs a moment after association.
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
     let (cam, mut stream, mut notifications) = Camera::connect(&args.addr, Config::default())
         .await
-        .with_context(|| format!("cannot reach camera at {} – connected to its Wi-Fi?", args.addr))?;
+        .with_context(|| {
+            format!(
+                "cannot reach camera at {} – connected to its Wi-Fi?",
+                args.addr
+            )
+        })?;
 
     let params = StartLiveStream {
         resolution: args.resolution,
         video_bitrate: args.bitrate,
         ..Default::default()
     };
-    cam.start_live_stream((!args.empty_start).then_some(&params)).await?;
+    cam.start_live_stream((!args.empty_start).then_some(&params))
+        .await?;
 
     let mut file: Option<Box<dyn AsyncWrite + Unpin + Send>> = match &args.output {
         None => None,
         Some(p) if p.as_os_str() == "-" => Some(Box::new(tokio::io::stdout())),
         Some(p) => Some(Box::new(
-            tokio::fs::File::create(p).await.with_context(|| format!("create {}", p.display()))?,
+            tokio::fs::File::create(p)
+                .await
+                .with_context(|| format!("create {}", p.display()))?,
         )),
     };
     let mut player: Option<Child> = None;
     let mut codec: Option<video::Codec> = None;
 
     let started = Instant::now();
-    let deadline = args.duration.map(|s| tokio::time::Instant::now() + Duration::from_secs(s));
+    let deadline = args
+        .duration
+        .map(|s| tokio::time::Instant::now() + Duration::from_secs(s));
     let mut stats = Stats::default();
     let mut report = tokio::time::interval(Duration::from_secs(5));
     report.tick().await;
@@ -198,7 +207,14 @@ async fn main() -> Result<()> {
 
 fn spawn_ffplay(codec: video::Codec) -> Result<Child> {
     Command::new("ffplay")
-        .args(["-loglevel", "warning", "-fflags", "nobuffer", "-flags", "low_delay"])
+        .args([
+            "-loglevel",
+            "warning",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+        ])
         .args(["-framedrop", "-window_title", "Insta360 X5"])
         .args(["-f", codec.ffmpeg_format(), "-i", "pipe:0"])
         .stdin(Stdio::piped())
@@ -216,8 +232,11 @@ struct Stats {
 impl Stats {
     fn log(&self, elapsed: Duration) {
         let secs = elapsed.as_secs_f64().max(0.001);
-        let types: Vec<String> =
-            self.subtypes.iter().map(|(t, n)| format!("0x{t:02x}:{n}")).collect();
+        let types: Vec<String> = self
+            .subtypes
+            .iter()
+            .map(|(t, n)| format!("0x{t:02x}:{n}"))
+            .collect();
         info!(
             "{:.0}s: video {:.1} MB ({:.2} Mbit/s), packets by subtype [{}]",
             secs,

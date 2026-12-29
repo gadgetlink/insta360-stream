@@ -22,13 +22,16 @@ fn test_config() -> Config {
 }
 
 async fn connect(fake: &FakeCamera) -> (Camera, mpsc::Receiver<StreamPacket>) {
-    let (cam, stream, _notifications) =
-        Camera::connect(fake.addr, test_config()).await.expect("connect");
+    let (cam, stream, _notifications) = Camera::connect(fake.addr, test_config())
+        .await
+        .expect("connect");
     (cam, stream)
 }
 
 async fn next_packet(stream: &mut mpsc::Receiver<StreamPacket>) -> Option<StreamPacket> {
-    timeout(Duration::from_secs(5), stream.recv()).await.expect("no stream packet in time")
+    timeout(Duration::from_secs(5), stream.recv())
+        .await
+        .expect("no stream packet in time")
 }
 
 #[tokio::test]
@@ -73,7 +76,11 @@ async fn stream_is_kept_alive_with_increasing_seq() {
     let mut last = start.seq;
     for _ in 0..3 {
         let poll = fake.expect_command(cmd::GET_CURRENT_CAPTURE_STATUS).await;
-        assert!(poll.seq > last, "seq must increase: {} after {last}", poll.seq);
+        assert!(
+            poll.seq > last,
+            "seq must increase: {} after {last}",
+            poll.seq
+        );
         last = poll.seq;
     }
 }
@@ -90,12 +97,23 @@ async fn stop_live_stream_sends_stop_command() {
 
 #[tokio::test]
 async fn rejected_start_is_an_error() {
-    let fake = common::spawn(Behavior { start_code: code::ERROR, ..Default::default() }).await;
+    let fake = common::spawn(Behavior {
+        start_code: code::ERROR,
+        ..Default::default()
+    })
+    .await;
     let (cam, _stream) = connect(&fake).await;
 
     let err = cam.start_live_stream(None).await.unwrap_err();
     assert!(
-        matches!(err, Error::Rejected { cmd: cmd::START_LIVE_STREAM, code: code::ERROR, .. }),
+        matches!(
+            err,
+            Error::Rejected {
+                cmd: cmd::START_LIVE_STREAM,
+                code: code::ERROR,
+                ..
+            }
+        ),
         "unexpected error: {err:?}"
     );
 }
@@ -120,8 +138,15 @@ async fn stream_ends_when_camera_disconnects() {
 
 #[tokio::test]
 async fn missing_sync_reply_times_out() {
-    let fake = common::spawn(Behavior { reply_sync: false, ..Default::default() }).await;
-    let config = Config { connect_timeout: Duration::from_millis(300), ..test_config() };
+    let fake = common::spawn(Behavior {
+        reply_sync: false,
+        ..Default::default()
+    })
+    .await;
+    let config = Config {
+        connect_timeout: Duration::from_millis(300),
+        ..test_config()
+    };
 
     match Camera::connect(fake.addr, config).await {
         Err(Error::Timeout(_)) => {}
@@ -133,6 +158,9 @@ async fn missing_sync_reply_times_out() {
 #[tokio::test]
 async fn connect_to_closed_port_fails() {
     // Bind and drop a listener to get a port that is very likely closed.
-    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
     assert!(Camera::connect(addr, test_config()).await.is_err());
 }
