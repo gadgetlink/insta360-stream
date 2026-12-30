@@ -94,7 +94,8 @@ async fn main() -> Result<()> {
 
     if let Some(ssid) = &args.wifi {
         let ssid = (!ssid.is_empty()).then_some(ssid.clone());
-        let password = args.password.clone();
+        // A variable that is set but empty means "no password".
+        let password = args.password.clone().filter(|p| !p.is_empty());
         tokio::task::spawn_blocking(move || join_camera(ssid, password.as_deref())).await??;
         // DHCP needs a moment after association.
         tokio::time::sleep(Duration::from_secs(1)).await;
