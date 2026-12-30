@@ -33,7 +33,7 @@ Tested on Linux (Fedora). The camera's firmware version was not recorded.
 
 ## Requirements
 
-- Rust (edition 2024)
+- Rust 1.88 or newer
 - The computer must be connected to the **camera's own Wi-Fi hotspot**. The
   camera only serves the preview to clients associated with its hotspot. Enable
   Wi-Fi on the camera first. The SSID looks like `X5 XXXXXX.OSC`; the password is

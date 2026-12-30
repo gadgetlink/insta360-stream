@@ -2,6 +2,7 @@
 name = "insta360-stream"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Wireless live preview from an Insta360 X5 (unofficial port-6666 protocol)"
 
 # Dependencies of the library itself – keep these minimal, every project
