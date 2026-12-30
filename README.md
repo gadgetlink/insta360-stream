@@ -28,17 +28,17 @@ Tested on Linux (Fedora). The camera's firmware version was not recorded.
 - Async client ([tokio](https://tokio.rs)) for the camera's control/preview channel (`192.168.42.1:6666`)
 - Starts and stops the live preview and keeps it running
 - Delivers the video as a raw H.264 Annex-B elementary stream (dual fisheye, not stitched)
-- Optional helper to join the camera's hotspot via `nmcli` (Linux only)
+- Finds the camera's hotspot and joins it with [`wifi-join`](https://github.com/gadgetlink/wifi-join) (Linux only)
 - Example program for live view and recording
 
 ## Requirements
 
-- Rust (edition 2024)
+- Rust 1.88 or newer
 - The computer must be connected to the **camera's own Wi-Fi hotspot**. The
   camera only serves the preview to clients associated with its hotspot. Enable
   Wi-Fi on the camera first. The SSID looks like `X5 XXXXXX.OSC`; the password is
   shown in the camera's Wi-Fi settings.
-- Optional: NetworkManager (`nmcli`) for the Wi-Fi helper
+- Optional: NetworkManager (`nmcli`) for joining the hotspot from the program
 - Optional: `ffmpeg`/`ffplay` for the example program's live view
 
 While connected to the camera's hotspot, the computer has no internet access.
@@ -49,7 +49,7 @@ While connected to the camera's hotspot, the computer has no internet access.
 
 ```toml
 [dependencies]
-insta360-stream = { git = "https://github.com/<user>/insta360-stream" }
+insta360-stream = { git = "https://github.com/gadgetlink/insta360-stream" }
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -77,7 +77,8 @@ The library logs via [`tracing`](https://docs.rs/tracing); install a subscriber
 ### Example program
 
 ```sh
-# the hotspot password (shown in the camera's Wi-Fi settings)
+# the hotspot password (shown in the camera's Wi-Fi settings),
+# only needed the first time
 export INSTA360_WIFI_PASSWORD=<password>
 
 # join the hotspot and show the live preview
@@ -124,7 +125,7 @@ Module overview:
 | `messages` | hand-encoded protobuf messages (`StartLiveStream`) |
 | `client` | `Camera` handle; a background task handles keepalives, request/response matching and keeping the stream alive |
 | `video` | H.264 / H.265 detection |
-| `wifi` | joining the hotspot via `nmcli` |
+| `wifi` | finding the camera's hotspot; joining is done by the crate `wifi-join` |
 
 ### Data flow
 

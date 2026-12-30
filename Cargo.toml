@@ -2,6 +2,7 @@
 name = "insta360-stream"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Wireless live preview from an Insta360 X5 (unofficial port-6666 protocol)"
 
 # Dependencies of the library itself – keep these minimal, every project
@@ -13,6 +14,8 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["net", "rt", "sync", "time", "macros"] }
 tokio-util = { version = "0.7.20", features = ["codec"] }
 tracing = "0.1.44"
+# Not on crates.io yet. Pinned, so that changes there never arrive unnoticed.
+wifi-join = { git = "https://github.com/gadgetlink/wifi-join", rev = "2149ee4" }
 
 # Only for examples/ and tests – not pulled in by users of the library.
 [dev-dependencies]
