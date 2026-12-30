@@ -3,7 +3,7 @@
 //! Shows how to use the `insta360_stream` library. Run with
 //! `cargo run --example live_view -- --help`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -11,14 +11,19 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use insta360_stream::client::{Camera, Config};
+use insta360_stream::client::{Camera, Config, Response, StreamPacket};
 use insta360_stream::messages::{StartLiveStream, VideoResolution};
 use insta360_stream::protocol::{self, STREAM_VIDEO};
 use insta360_stream::video;
 use insta360_stream::wifi::{self, wifi_join};
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
 
 /// Live preview from an Insta360 X5 over Wi-Fi.
 ///
@@ -90,8 +95,12 @@ async fn main() -> Result<()> {
         )
         .with_writer(std::io::stderr)
         .init();
-    let args = Args::parse();
+    run(Args::parse()).await
+}
 
+/// Joins the hotspot if wanted, then receives the live stream until the
+/// duration is reached, the user interrupts or the connection is lost.
+async fn run(args: Args) -> Result<()> {
     if let Some(ssid) = &args.wifi {
         let ssid = (!ssid.is_empty()).then_some(ssid.clone());
         // A variable that is set but empty means "no password".
@@ -110,6 +119,15 @@ async fn main() -> Result<()> {
             )
         })?;
 
+    // Before the stream starts, so that a wrong path cannot interrupt it.
+    let mut outputs = Outputs {
+        file: match &args.output {
+            Some(path) => Some(open_output(path).await?),
+            None => None,
+        },
+        player: None,
+    };
+
     let params = StartLiveStream {
         resolution: args.resolution,
         video_bitrate: args.bitrate,
@@ -118,16 +136,50 @@ async fn main() -> Result<()> {
     cam.start_live_stream((!args.empty_start).then_some(&params))
         .await?;
 
-    let mut file: Option<Box<dyn AsyncWrite + Unpin + Send>> = match &args.output {
-        None => None,
-        Some(p) if p.as_os_str() == "-" => Some(Box::new(tokio::io::stdout())),
-        Some(p) => Some(Box::new(
-            tokio::fs::File::create(p)
-                .await
-                .with_context(|| format!("create {}", p.display()))?,
-        )),
-    };
-    let mut player: Option<Child> = None;
+    // Stop the stream in any case, also after an error.
+    let result = receive(&args, &mut stream, &mut notifications, &mut outputs).await;
+    if let Err(e) = cam.stop_live_stream().await {
+        warn!("stopping live stream failed: {e}");
+    }
+    result?;
+
+    if let Some(mut f) = outputs.file {
+        f.flush().await?;
+    }
+    if let Some(mut p) = outputs.player {
+        drop(p.stdin.take());
+        let _ = p.wait().await;
+    }
+    Ok(())
+}
+
+/// Where the video goes.
+struct Outputs {
+    file: Option<Box<dyn AsyncWrite + Unpin + Send>>,
+    /// Started by [`receive`] as soon as the codec is known.
+    player: Option<Child>,
+}
+
+/// Opens the output file, or stdout for "-".
+async fn open_output(path: &Path) -> Result<Box<dyn AsyncWrite + Unpin + Send>> {
+    if path.as_os_str() == "-" {
+        return Ok(Box::new(tokio::io::stdout()));
+    }
+    let file = tokio::fs::File::create(path)
+        .await
+        .with_context(|| format!("create {}", path.display()))?;
+    Ok(Box::new(file))
+}
+
+/// Passes the running stream on to the outputs until the duration is reached,
+/// the user interrupts, the player is closed or the connection is lost. Does
+/// not stop the stream.
+async fn receive(
+    args: &Args,
+    stream: &mut mpsc::Receiver<StreamPacket>,
+    notifications: &mut mpsc::Receiver<Response>,
+    outputs: &mut Outputs,
+) -> Result<()> {
     let mut codec: Option<video::Codec> = None;
 
     let started = Instant::now();
@@ -159,17 +211,17 @@ async fn main() -> Result<()> {
                             info!("video codec: {c:?} (after {:.1?})", started.elapsed());
                             codec = Some(c);
                             if args.play {
-                                player = Some(spawn_ffplay(c)?);
+                                outputs.player = Some(spawn_ffplay(c)?);
                             }
                         }
                         None => continue,
                     }
                 }
 
-                if let Some(f) = file.as_mut() {
+                if let Some(f) = outputs.file.as_mut() {
                     f.write_all(&pkt.data).await?;
                 }
-                if let Some(p) = player.as_mut() {
+                if let Some(p) = outputs.player.as_mut() {
                     let stdin = p.stdin.as_mut().expect("piped stdin");
                     if stdin.write_all(&pkt.data).await.is_err() {
                         info!("player closed");
@@ -193,16 +245,6 @@ async fn main() -> Result<()> {
     }
 
     stats.log(started.elapsed());
-    if let Err(e) = cam.stop_live_stream().await {
-        warn!("stopping live stream failed: {e}");
-    }
-    if let Some(mut f) = file {
-        f.flush().await?;
-    }
-    if let Some(mut p) = player {
-        drop(p.stdin.take());
-        let _ = p.wait().await;
-    }
     Ok(())
 }
 
@@ -269,5 +311,54 @@ impl Stats {
             self.video_bytes as f64 * 8.0 / 1e6 / secs,
             types.join(" ")
         );
+    }
+}
+
+/// Tests against the simulated camera in `tests/common/`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::{Behavior, FakeCamera};
+    use insta360_stream::protocol::cmd;
+
+    async fn run_with_output(fake: &FakeCamera, output: &str) -> Result<()> {
+        let addr = fake.addr.to_string();
+        // The duration only protects the tests from running forever.
+        run(Args::parse_from([
+            "live_view",
+            "--addr",
+            &addr,
+            "--duration",
+            "5",
+            "-o",
+            output,
+        ]))
+        .await
+    }
+
+    #[tokio::test]
+    async fn invalid_output_fails_before_the_stream_starts() {
+        let mut fake = common::spawn(Behavior::default()).await;
+
+        let error = run_with_output(&fake, "/missing/dir/x.h264")
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("/missing/dir/x.h264"));
+        while let Ok(command) = fake.commands.try_recv() {
+            assert_ne!(command.code, cmd::START_LIVE_STREAM);
+        }
+    }
+
+    #[cfg(target_os = "linux")] // writing to /dev/full always fails
+    #[tokio::test]
+    async fn stream_is_stopped_if_writing_fails() {
+        let mut fake = common::spawn(Behavior::default()).await;
+
+        let error = run_with_output(&fake, "/dev/full").await.unwrap_err();
+
+        let error = error.downcast_ref::<std::io::Error>().expect("I/O error");
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+        fake.expect_command(cmd::STOP_LIVE_STREAM).await;
     }
 }
