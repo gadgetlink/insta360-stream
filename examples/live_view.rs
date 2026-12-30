@@ -484,6 +484,9 @@ fn spawn_ffplay(codec: video::Codec) -> Result<Child> {
             "low_delay",
         ])
         .args(["-framedrop", "-window_title", "Insta360 X5"])
+        // Show each picture at once instead of on a schedule. Otherwise ffplay
+        // continues after a pause where it stopped and stays behind for good.
+        .args(["-vf", "setpts=0"])
         .args(["-f", codec.ffmpeg_format(), "-i", "pipe:0"])
         .stdin(Stdio::piped())
         .kill_on_drop(true)
