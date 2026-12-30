@@ -196,7 +196,7 @@ been examined.
 cargo test
 ```
 
-The tests in `tests/` need no camera. `tests/client.rs` runs the client
+The tests in `tests/` and `examples/live_view.rs` need no camera. `tests/client.rs` runs the client
 against a simulated camera (`tests/common/mod.rs`) on localhost. They check
 that the client is consistent with the protocol as described above, not that
 the real camera behaves that way.
