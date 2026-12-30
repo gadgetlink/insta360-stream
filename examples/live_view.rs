@@ -37,6 +37,9 @@ const RECORDING_QUEUE: usize = 1800;
 const PLAYER_QUEUE: usize = 60;
 /// How long to wait at the end for an output that no longer accepts anything.
 const FINISH_LIMIT: Duration = Duration::from_secs(2);
+/// Packets are written in pieces of this size, so that a slow output shows
+/// progress within a large picture too. Keyframes of the X5 have about 200 kB.
+const WRITE_CHUNK: usize = 16 * 1024;
 
 /// Live preview from an Insta360 X5 over Wi-Fi.
 ///
@@ -228,7 +231,7 @@ impl RecordingTarget {
 struct Writer {
     queue: mpsc::Sender<Bytes>,
     task: JoinHandle<std::io::Result<()>>,
-    /// Number of packets written so far.
+    /// Number of chunks written so far, see [`WRITE_CHUNK`].
     written: Arc<AtomicUsize>,
 }
 
@@ -239,8 +242,10 @@ impl Writer {
         let counter = Arc::clone(&written);
         let task = tokio::spawn(async move {
             while let Some(data) = data.recv().await {
-                output.write_all(&data).await?;
-                counter.fetch_add(1, Ordering::Relaxed);
+                for chunk in data.chunks(WRITE_CHUNK) {
+                    output.write_all(chunk).await?;
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
             }
             output.flush().await
         });
@@ -657,7 +662,10 @@ mod tests {
 
         receive_packets(&mut outputs, 100).await.unwrap();
 
-        assert!(outputs.recording.unwrap().finish().await.is_none());
+        let error = finish_recording(outputs.recording.unwrap())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("missing"), "{error}");
     }
 
     #[tokio::test]
@@ -723,19 +731,19 @@ mod tests {
         assert!(!input.send(&Bytes::from_static(common::VIDEO_P)));
     }
 
-    #[tokio::test]
-    async fn slow_output_gets_everything() {
+    /// Sends `packets` to an output that accepts `step` bytes at a time with
+    /// pauses shorter than [`FINISH_LIMIT`]. Everything must arrive.
+    async fn check_slow_output(packets: &[Bytes], step: usize) {
         use tokio::io::AsyncReadExt;
         let (output, mut reader) = tokio::io::duplex(1);
         let writer = Writer::spawn(output, RECORDING_QUEUE);
-        for _ in 0..4 {
-            writer.send(&Bytes::from_static(&[1; 10])).unwrap();
+        for packet in packets {
+            writer.send(packet).unwrap();
         }
 
-        // Takes longer than FINISH_LIMIT in total, but never stops for long.
         let reading = async {
             let mut received = 0;
-            let mut buffer = [0; 10];
+            let mut buffer = vec![0; step];
             while reader.read_exact(&mut buffer).await.is_ok() {
                 received += buffer.len();
                 tokio::time::sleep(FINISH_LIMIT / 3).await;
@@ -745,6 +753,17 @@ mod tests {
         let (received, finished) = tokio::join!(reading, writer.finish());
 
         finished.expect("gave up").unwrap();
-        assert_eq!(received, 40);
+        assert_eq!(received, packets.iter().map(Bytes::len).sum::<usize>());
+    }
+
+    #[tokio::test]
+    async fn slow_output_gets_everything() {
+        check_slow_output(&vec![Bytes::from_static(&[1; 10]); 4], 10).await;
+    }
+
+    #[tokio::test]
+    async fn slow_output_gets_a_large_picture() {
+        // Takes more than twice FINISH_LIMIT for this one packet.
+        check_slow_output(&[vec![1; 8 * WRITE_CHUNK].into()], WRITE_CHUNK).await;
     }
 }
