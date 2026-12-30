@@ -54,7 +54,28 @@ pub fn looks_like_camera(ssid: &str) -> bool {
 /// range. A hotspot that was switched on just now can be missing; scan again
 /// in that case.
 pub fn find_cameras() -> wifi_join::Result<Vec<Network>> {
-    let mut networks = wifi_join::scan()?;
-    networks.retain(|network| looks_like_camera(&network.ssid));
-    Ok(networks)
+    Ok(only_cameras(wifi_join::scan()?, |network| &network.ssid))
+}
+
+/// Keeps the networks that look like cameras, in the same order.
+///
+/// Generic, because tests cannot create a [`Network`] themselves.
+fn only_cameras<T>(mut networks: Vec<T>, ssid: impl Fn(&T) -> &str) -> Vec<T> {
+    networks.retain(|network| looks_like_camera(ssid(network)));
+    networks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_cameras_keeps_cameras_in_order() {
+        let networks = vec!["X5 NEAR.OSC", "Neighbour", "X5 FAR.OSC"];
+        assert_eq!(
+            only_cameras(networks, |ssid| ssid),
+            ["X5 NEAR.OSC", "X5 FAR.OSC"]
+        );
+        assert!(only_cameras(vec!["Neighbour"], |ssid| ssid).is_empty());
+    }
 }
