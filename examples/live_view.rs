@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -33,7 +35,7 @@ mod common;
 const RECORDING_QUEUE: usize = 1800;
 /// The same for the player: about two seconds, so that the view stays live.
 const PLAYER_QUEUE: usize = 60;
-/// How long to wait at the end for an output that does not accept the rest.
+/// How long to wait at the end for an output that no longer accepts anything.
 const FINISH_LIMIT: Duration = Duration::from_secs(2);
 
 /// Live preview from an Insta360 X5 over Wi-Fi.
@@ -226,18 +228,27 @@ impl RecordingTarget {
 struct Writer {
     queue: mpsc::Sender<Bytes>,
     task: JoinHandle<std::io::Result<()>>,
+    /// Number of packets written so far.
+    written: Arc<AtomicUsize>,
 }
 
 impl Writer {
     fn spawn(mut output: impl AsyncWrite + Unpin + Send + 'static, queue_len: usize) -> Self {
         let (queue, mut data) = mpsc::channel::<Bytes>(queue_len);
+        let written = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&written);
         let task = tokio::spawn(async move {
             while let Some(data) = data.recv().await {
                 output.write_all(&data).await?;
+                counter.fetch_add(1, Ordering::Relaxed);
             }
             output.flush().await
         });
-        Self { queue, task }
+        Self {
+            queue,
+            task,
+            written,
+        }
     }
 
     /// Queues `data` without waiting. Fails if the queue is full or if
@@ -246,29 +257,43 @@ impl Writer {
         self.queue.try_send(data.clone())
     }
 
-    /// Writes what is still queued. Returns `None` if that takes longer than
-    /// [`FINISH_LIMIT`].
+    /// Writes what is still queued, however long that takes. Gives up and
+    /// returns `None` if nothing is accepted for [`FINISH_LIMIT`], or if the
+    /// user presses Ctrl+C.
     async fn finish(self) -> Option<std::io::Result<()>> {
-        let Self { queue, mut task } = self;
+        let Self {
+            queue,
+            mut task,
+            written,
+        } = self;
         drop(queue); // the task ends when the queue is empty
-        match tokio::time::timeout(FINISH_LIMIT, &mut task).await {
-            Ok(result) => Some(result.unwrap_or_else(|e| Err(e.into()))),
-            Err(_) => {
-                task.abort();
-                None
+        let interrupted = tokio::signal::ctrl_c();
+        tokio::pin!(interrupted);
+        let mut before = written.load(Ordering::Relaxed);
+        loop {
+            tokio::select! {
+                result = &mut task => return Some(result.unwrap_or_else(|e| Err(e.into()))),
+                _ = tokio::time::sleep(FINISH_LIMIT) => {
+                    let now = written.load(Ordering::Relaxed);
+                    if now == before {
+                        break;
+                    }
+                    before = now;
+                }
+                _ = &mut interrupted => break,
             }
         }
+        task.abort();
+        None
     }
 }
 
-/// Reports write errors, and warns if the end of the recording is missing.
+/// Waits for the rest of the recording. Fails on write errors, or if the end
+/// is missing.
 async fn finish_recording(recording: Writer) -> Result<()> {
     match recording.finish().await {
         Some(result) => Ok(result?),
-        None => {
-            warn!("the output does not accept data, the end of the recording is missing");
-            Ok(())
-        }
+        None => bail!("the end of the recording is missing, the output did not accept it in time"),
     }
 }
 
@@ -327,7 +352,7 @@ impl Player {
     /// once if it does not accept the rest of the video.
     async fn finish(mut self) {
         if self.input.writer.finish().await.is_none() {
-            warn!("player does not respond, closing it");
+            warn!("player did not accept the rest of the video, closing it");
         } else {
             tokio::select! {
                 _ = self.process.wait() => return,
@@ -693,5 +718,30 @@ mod tests {
         }
 
         assert!(!input.send(&Bytes::from_static(common::VIDEO_P)));
+    }
+
+    #[tokio::test]
+    async fn slow_output_gets_everything() {
+        use tokio::io::AsyncReadExt;
+        let (output, mut reader) = tokio::io::duplex(1);
+        let writer = Writer::spawn(output, RECORDING_QUEUE);
+        for _ in 0..4 {
+            writer.send(&Bytes::from_static(&[1; 10])).unwrap();
+        }
+
+        // Takes longer than FINISH_LIMIT in total, but never stops for long.
+        let reading = async {
+            let mut received = 0;
+            let mut buffer = [0; 10];
+            while reader.read_exact(&mut buffer).await.is_ok() {
+                received += buffer.len();
+                tokio::time::sleep(FINISH_LIMIT / 3).await;
+            }
+            received
+        };
+        let (received, finished) = tokio::join!(reading, writer.finish());
+
+        finished.expect("gave up").unwrap();
+        assert_eq!(received, 40);
     }
 }
