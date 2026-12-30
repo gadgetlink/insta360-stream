@@ -13,7 +13,7 @@ A Rust library for receiving the live preview stream of an **Insta360 X5** over 
 
 | What | State |
 |---|---|
-| Joining the camera's Wi-Fi hotspot (Linux, NetworkManager) | `wifi-join` tested on the real X5, its use in the example program not yet |
+| Joining the camera's Wi-Fi hotspot (Linux, NetworkManager) | tested on the real X5 |
 | Connection handshake, starting the live preview | tested on the real X5 |
 | Live view via `ffplay` (example program) | tested on the real X5 |
 | Recording the raw stream to a file | tested only against the simulated camera |
