@@ -8,11 +8,13 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
 use clap::Parser;
 use tokio::fs::File;
-use tokio::io::{AsyncWriteExt, Stdout};
+use tokio::io::{AsyncWrite, AsyncWriteExt, Stdout};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -25,6 +27,14 @@ use insta360_stream::wifi::{self, wifi_join};
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
 mod common;
+
+/// How many packets the recording may lag behind: about one minute, 60 MB. On
+/// the X5 one packet is one picture, and it sends 30 per second.
+const RECORDING_QUEUE: usize = 1800;
+/// The same for the player: about two seconds, so that the view stays live.
+const PLAYER_QUEUE: usize = 60;
+/// How long to wait at the end for an output that does not accept the rest.
+const FINISH_LIMIT: Duration = Duration::from_secs(2);
 
 /// Live preview from an Insta360 X5 over Wi-Fi.
 ///
@@ -88,15 +98,20 @@ fn parse_u8(s: &str) -> Result<u8, String> {
     .map_err(|e| e.to_string())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .with_writer(std::io::stderr)
         .init();
-    run(Args::parse()).await
+    let args = Args::parse();
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run(args));
+    // Dropping the runtime would wait for a write that never returns, e.g. to
+    // a pipe that nobody reads.
+    runtime.shutdown_background();
+    result
 }
 
 /// Joins the hotspot if wanted, then receives the live stream until the
@@ -121,7 +136,10 @@ async fn run(args: Args) -> Result<()> {
         })?;
 
     // Before the stream starts, so that a wrong path cannot interrupt it.
-    let mut outputs = Outputs::open(args.output.as_deref()).await?;
+    let recording = match &args.output {
+        Some(path) => Some(RecordingTarget::open(path).await?),
+        None => None,
+    };
 
     let params = StartLiveStream {
         resolution: args.resolution,
@@ -132,81 +150,203 @@ async fn run(args: Args) -> Result<()> {
         .await?;
 
     // Stop the stream in any case, also after an error.
-    let result = receive(&args, &mut stream, &mut notifications, &mut outputs).await;
+    let mut outputs = Outputs::default();
+    let result = async {
+        if let Some(target) = recording {
+            outputs.recording = Some(target.start().await?);
+        }
+        receive(&args, &mut stream, &mut notifications, &mut outputs).await
+    }
+    .await;
     if let Err(e) = cam.stop_live_stream().await {
         warn!("stopping live stream failed: {e}");
     }
-    result?;
 
-    if let Some(mut f) = outputs.file {
-        f.flush().await?;
-    }
-    if let Some(mut out) = outputs.stdout {
-        out.flush().await?;
-    }
-    if let Some(mut p) = outputs.player {
-        drop(p.stdin.take());
-        let _ = p.wait().await;
+    let recorded = match outputs.recording {
+        Some(recording) => finish_recording(recording).await,
+        None => Ok(()),
+    };
+    result?;
+    recorded?;
+    if let Some(player) = outputs.player {
+        player.finish().await;
     }
     Ok(())
 }
 
-/// Where the video goes.
+/// Where the video goes. Each output has its own task and queue, so that one
+/// that does not accept data holds up neither the other nor the main loop.
+#[derive(Default)]
 struct Outputs {
-    file: Option<File>,
-    stdout: Option<Stdout>,
+    recording: Option<Writer>,
     /// Started by [`receive`] as soon as the codec is known.
-    player: Option<Child>,
+    player: Option<Player>,
 }
 
-impl Outputs {
-    /// Opens the output file, or stdout for "-". An existing file keeps its
-    /// content until [`receive`] empties it: if the stream cannot be started,
-    /// an old recording is not lost.
-    async fn open(output: Option<&Path>) -> Result<Self> {
-        let mut outputs = Self {
-            file: None,
-            stdout: None,
-            player: None,
-        };
-        match output {
-            None => {}
-            Some(path) if path.as_os_str() == "-" => outputs.stdout = Some(tokio::io::stdout()),
-            Some(path) => {
-                let file = File::options()
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(path)
-                    .await
-                    .with_context(|| format!("create {}", path.display()))?;
-                outputs.file = Some(file);
+/// An opened output that nothing has been written to yet.
+enum RecordingTarget {
+    File(File),
+    Stdout(Stdout),
+}
+
+impl RecordingTarget {
+    /// Opens the file, or stdout for "-". An existing file keeps its content
+    /// until [`start`](Self::start): if the stream cannot be started, an old
+    /// recording is not lost.
+    async fn open(path: &Path) -> Result<Self> {
+        if path.as_os_str() == "-" {
+            return Ok(Self::Stdout(tokio::io::stdout()));
+        }
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .await
+            .with_context(|| format!("create {}", path.display()))?;
+        Ok(Self::File(file))
+    }
+
+    /// Empties a regular file (pipes and devices have no old content) and
+    /// starts the task that writes to the output.
+    async fn start(self) -> Result<Writer> {
+        match self {
+            Self::Stdout(stdout) => Ok(Writer::spawn(stdout, RECORDING_QUEUE)),
+            Self::File(file) => {
+                if file.metadata().await?.is_file() {
+                    file.set_len(0).await.context("empty the output file")?;
+                }
+                Ok(Writer::spawn(file, RECORDING_QUEUE))
             }
         }
-        Ok(outputs)
     }
 }
 
-/// Removes the old content of a regular file. Pipes and devices have none.
-async fn empty_file(file: &File) -> std::io::Result<()> {
-    if file.metadata().await?.is_file() {
-        file.set_len(0).await?;
+/// A task that writes queued data to an output.
+struct Writer {
+    queue: mpsc::Sender<Bytes>,
+    task: JoinHandle<std::io::Result<()>>,
+}
+
+impl Writer {
+    fn spawn(mut output: impl AsyncWrite + Unpin + Send + 'static, queue_len: usize) -> Self {
+        let (queue, mut data) = mpsc::channel::<Bytes>(queue_len);
+        let task = tokio::spawn(async move {
+            while let Some(data) = data.recv().await {
+                output.write_all(&data).await?;
+            }
+            output.flush().await
+        });
+        Self { queue, task }
     }
-    Ok(())
+
+    /// Queues `data` without waiting. Fails if the queue is full or if
+    /// writing has failed; [`finish`](Self::finish) then returns the reason.
+    fn send(&self, data: &Bytes) -> Result<(), TrySendError<Bytes>> {
+        self.queue.try_send(data.clone())
+    }
+
+    /// Writes what is still queued. Returns `None` if that takes longer than
+    /// [`FINISH_LIMIT`].
+    async fn finish(self) -> Option<std::io::Result<()>> {
+        let Self { queue, mut task } = self;
+        drop(queue); // the task ends when the queue is empty
+        match tokio::time::timeout(FINISH_LIMIT, &mut task).await {
+            Ok(result) => Some(result.unwrap_or_else(|e| Err(e.into()))),
+            Err(_) => {
+                task.abort();
+                None
+            }
+        }
+    }
+}
+
+/// Reports write errors, and warns if the end of the recording is missing.
+async fn finish_recording(recording: Writer) -> Result<()> {
+    match recording.finish().await {
+        Some(result) => Ok(result?),
+        None => {
+            warn!("the output does not accept data, the end of the recording is missing");
+            Ok(())
+        }
+    }
+}
+
+/// Queues video for the player. If the player is too slow or paused, pictures
+/// are dropped up to the next parameter sets, which the X5 sends once per
+/// second. Decoding can start there, so the picture stays clean.
+struct PlayerInput {
+    writer: Writer,
+    dropping: bool,
+}
+
+impl PlayerInput {
+    fn new(output: impl AsyncWrite + Unpin + Send + 'static) -> Self {
+        Self {
+            writer: Writer::spawn(output, PLAYER_QUEUE),
+            dropping: false,
+        }
+    }
+
+    /// Returns `false` if the player has been closed.
+    fn send(&mut self, data: &Bytes) -> bool {
+        if self.dropping && video::detect_codec(data).is_none() {
+            return !self.writer.queue.is_closed();
+        }
+        match self.writer.send(data) {
+            Ok(()) => self.dropping = false,
+            Err(TrySendError::Full(_)) => {
+                if !self.dropping {
+                    warn!("player is paused or too slow, dropping pictures");
+                }
+                self.dropping = true;
+            }
+            Err(TrySendError::Closed(_)) => return false,
+        }
+        true
+    }
+}
+
+/// A running ffplay.
+struct Player {
+    process: Child,
+    input: PlayerInput,
+}
+
+impl Player {
+    fn spawn(codec: video::Codec) -> Result<Self> {
+        let mut process = spawn_ffplay(codec)?;
+        let stdin = process.stdin.take().expect("piped stdin");
+        Ok(Self {
+            process,
+            input: PlayerInput::new(stdin),
+        })
+    }
+
+    /// Waits until the user closes the player or presses Ctrl+C. Ends it at
+    /// once if it does not accept the rest of the video.
+    async fn finish(mut self) {
+        if self.input.writer.finish().await.is_none() {
+            warn!("player does not respond, closing it");
+        } else {
+            tokio::select! {
+                _ = self.process.wait() => return,
+                _ = tokio::signal::ctrl_c() => info!("interrupted"),
+            }
+        }
+        let _ = self.process.kill().await;
+    }
 }
 
 /// Passes the running stream on to the outputs until the duration is reached,
-/// the user interrupts, the player is closed or the connection is lost. Does
-/// not stop the stream.
+/// the user interrupts, the player is closed, the recording fails or the
+/// connection is lost. Never waits for an output. Does not stop the stream.
 async fn receive(
     args: &Args,
     stream: &mut mpsc::Receiver<StreamPacket>,
     notifications: &mut mpsc::Receiver<Response>,
     outputs: &mut Outputs,
 ) -> Result<()> {
-    if let Some(f) = &outputs.file {
-        empty_file(f).await.context("empty the output file")?;
-    }
     let mut codec: Option<video::Codec> = None;
 
     let started = Instant::now();
@@ -216,6 +356,9 @@ async fn receive(
     let mut stats = Stats::default();
     let mut report = tokio::time::interval(Duration::from_secs(5));
     report.tick().await;
+    // Created once, so that no Ctrl+C is missed between two loop passes.
+    let interrupted = tokio::signal::ctrl_c();
+    tokio::pin!(interrupted);
 
     loop {
         tokio::select! {
@@ -238,25 +381,28 @@ async fn receive(
                             info!("video codec: {c:?} (after {:.1?})", started.elapsed());
                             codec = Some(c);
                             if args.play {
-                                outputs.player = Some(spawn_ffplay(c)?);
+                                outputs.player = Some(Player::spawn(c)?);
                             }
                         }
                         None => continue,
                     }
                 }
 
-                if let Some(f) = outputs.file.as_mut() {
-                    f.write_all(&pkt.data).await?;
-                }
-                if let Some(out) = outputs.stdout.as_mut() {
-                    out.write_all(&pkt.data).await?;
-                }
-                if let Some(p) = outputs.player.as_mut() {
-                    let stdin = p.stdin.as_mut().expect("piped stdin");
-                    if stdin.write_all(&pkt.data).await.is_err() {
-                        info!("player closed");
-                        break;
+                if let Some(recording) = &outputs.recording {
+                    match recording.send(&pkt.data) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(_)) => bail!(
+                            "the output is too slow, recording stopped to avoid gaps in it"
+                        ),
+                        // `finish_recording` reports the write error.
+                        Err(TrySendError::Closed(_)) => break,
                     }
+                }
+                if let Some(player) = &mut outputs.player
+                    && !player.input.send(&pkt.data)
+                {
+                    info!("player closed");
+                    break;
                 }
             }
             Some(n) = notifications.recv() => {
@@ -267,7 +413,7 @@ async fn receive(
                 info!("duration reached");
                 break;
             }
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut interrupted => {
                 info!("interrupted");
                 break;
             }
@@ -442,5 +588,110 @@ mod tests {
 
         let expected = [common::VIDEO_SPS, common::VIDEO_P].concat();
         assert_eq!(std::fs::read(&old.0).unwrap(), expected);
+    }
+
+    /// Runs [`receive`] with a stream of `packets` that then stays open.
+    async fn receive_packets(outputs: &mut Outputs, packets: usize) -> Result<()> {
+        let args = Args::parse_from(["live_view", "--duration", "1"]);
+        let (sender, mut stream) = mpsc::channel(packets);
+        for _ in 0..packets {
+            sender
+                .try_send(StreamPacket {
+                    subtype: STREAM_VIDEO,
+                    header: [0; 9],
+                    data: Bytes::from_static(common::VIDEO_SPS),
+                })
+                .unwrap();
+        }
+        let (_notify, mut notifications) = mpsc::channel(1);
+        let limit = Duration::from_secs(10);
+        tokio::time::timeout(
+            limit,
+            receive(&args, &mut stream, &mut notifications, outputs),
+        )
+        .await
+        .expect("receive hangs")
+    }
+
+    /// An output that accepts one byte and then nothing more. It stays open as
+    /// long as the second value exists.
+    fn stalled() -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
+        tokio::io::duplex(1)
+    }
+
+    #[tokio::test]
+    async fn duration_ends_a_stalled_recording() {
+        let (output, _reader) = stalled();
+        let mut outputs = Outputs {
+            recording: Some(Writer::spawn(output, RECORDING_QUEUE)),
+            player: None,
+        };
+
+        receive_packets(&mut outputs, 100).await.unwrap();
+
+        assert!(outputs.recording.unwrap().finish().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn recording_stops_with_an_error_instead_of_gaps() {
+        let (output, _reader) = stalled();
+        let mut outputs = Outputs {
+            recording: Some(Writer::spawn(output, RECORDING_QUEUE)),
+            player: None,
+        };
+
+        let error = receive_packets(&mut outputs, RECORDING_QUEUE + 10)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("too slow"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn player_continues_at_the_next_parameter_sets() {
+        use tokio::io::AsyncReadExt;
+        const SPS: Bytes = Bytes::from_static(common::VIDEO_SPS);
+        const P: Bytes = Bytes::from_static(common::VIDEO_P);
+        let (output, mut reader) = tokio::io::duplex(1);
+        let mut input = PlayerInput::new(output);
+
+        // Nothing is read yet, so the queue fills up.
+        while !input.dropping {
+            assert!(input.send(&P));
+        }
+        // One write in progress at most, the rest waits in the queue.
+        let mut queued = vec![0; PLAYER_QUEUE * P.len()];
+        reader.read_exact(&mut queued).await.unwrap();
+
+        assert!(input.send(&P));
+        assert!(input.dropping, "must wait for parameter sets");
+        assert!(input.send(&SPS));
+        assert!(input.send(&P));
+        assert!(!input.dropping);
+
+        let reading = async {
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).await.unwrap();
+            rest
+        };
+        let (rest, finished) = tokio::join!(reading, input.writer.finish());
+        finished.unwrap().unwrap();
+        assert_eq!(rest, [SPS, P].concat());
+    }
+
+    #[tokio::test]
+    async fn closed_player_is_noticed_while_dropping() {
+        let (output, reader) = stalled();
+        let mut input = PlayerInput::new(output);
+        while !input.dropping {
+            assert!(input.send(&Bytes::from_static(common::VIDEO_P)));
+        }
+
+        drop(reader);
+        while !input.writer.task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(!input.send(&Bytes::from_static(common::VIDEO_P)));
     }
 }
