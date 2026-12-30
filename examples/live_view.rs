@@ -35,7 +35,8 @@ mod common;
 const RECORDING_QUEUE: usize = 1800;
 /// The same for the player: about two seconds, so that the view stays live.
 const PLAYER_QUEUE: usize = 60;
-/// How long to wait at the end for an output that no longer accepts anything.
+/// How long to wait at the end for an output that no longer accepts anything,
+/// and for the player to close.
 const FINISH_LIMIT: Duration = Duration::from_secs(2);
 /// Packets are written in pieces of this size, so that a slow output shows
 /// progress within a large picture too. Keyframes of the X5 have about 200 kB.
@@ -353,14 +354,15 @@ impl Player {
         })
     }
 
-    /// Waits until the user closes the player or presses Ctrl+C. Ends it at
-    /// once if it does not accept the rest of the video.
+    /// Lets the player show the rest of the video and close by itself. Ends
+    /// it if it does not, e.g. because it is paused, or on Ctrl+C.
     async fn finish(mut self) {
         if self.input.writer.finish().await.is_none() {
             warn!("player did not accept the rest of the video, closing it");
         } else {
             tokio::select! {
                 _ = self.process.wait() => return,
+                _ = tokio::time::sleep(FINISH_LIMIT) => info!("player is still open, closing it"),
                 _ = tokio::signal::ctrl_c() => info!("interrupted"),
             }
         }
@@ -488,6 +490,8 @@ fn spawn_ffplay(codec: video::Codec) -> Result<Child> {
             "-flags",
             "low_delay",
         ])
+        // Close at the end of the video, and keep the status line out of our log.
+        .args(["-autoexit", "-nostats"])
         .args(["-framedrop", "-window_title", "Insta360 X5"])
         // Show each picture at once instead of on a schedule. Otherwise ffplay
         // continues after a pause where it stopped and stays behind for good.
@@ -765,5 +769,36 @@ mod tests {
     async fn slow_output_gets_a_large_picture() {
         // Takes more than twice FINISH_LIMIT for this one packet.
         check_slow_output(&[vec![1; 8 * WRITE_CHUNK].into()], WRITE_CHUNK).await;
+    }
+
+    /// Starts `program` in place of ffplay and measures how long
+    /// [`Player::finish`] takes.
+    #[cfg(unix)]
+    async fn finish_player(program: &str, args: &[&str]) -> Duration {
+        let mut process = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let input = PlayerInput::new(process.stdin.take().unwrap());
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(10), Player { process, input }.finish())
+            .await
+            .expect("finish hangs");
+        started.elapsed()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn player_that_stays_open_is_closed() {
+        // Like a paused ffplay: does not react to the end of its input.
+        assert!(finish_player("sleep", &["60"]).await >= FINISH_LIMIT);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn player_that_ends_by_itself_is_not_waited_for() {
+        assert!(finish_player("cat", &[]).await < FINISH_LIMIT);
     }
 }
