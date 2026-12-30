@@ -13,6 +13,8 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["net", "rt", "sync", "time", "macros"] }
 tokio-util = { version = "0.7.20", features = ["codec"] }
 tracing = "0.1.44"
+# Not on crates.io yet. Pinned, so that changes there never arrive unnoticed.
+wifi-join = { git = "https://github.com/gadgetlink/wifi-join", rev = "2149ee4" }
 
 # Only for examples/ and tests – not pulled in by users of the library.
 [dev-dependencies]

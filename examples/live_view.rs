@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::process::{Child, Command};
@@ -17,7 +17,8 @@ use tracing_subscriber::EnvFilter;
 use insta360_stream::client::{Camera, Config};
 use insta360_stream::messages::{StartLiveStream, VideoResolution};
 use insta360_stream::protocol::{self, STREAM_VIDEO};
-use insta360_stream::{video, wifi};
+use insta360_stream::video;
+use insta360_stream::wifi::{self, wifi_join};
 
 /// Live preview from an Insta360 X5 over Wi-Fi.
 ///
@@ -34,8 +35,9 @@ struct Args {
     wifi: Option<String>,
 
     /// Hotspot password (shown in the camera's Wi-Fi settings). Needed with
-    /// --wifi. Can also be set via the environment variable instead of the
-    /// command line, so that it does not end up in the shell history.
+    /// --wifi, unless the computer has joined this camera before. Better set
+    /// it via the environment variable: on the command line it ends up in the
+    /// shell history and is visible in the process list.
     #[arg(long, env = "INSTA360_WIFI_PASSWORD", hide_env_values = true)]
     password: Option<String>,
 
@@ -92,10 +94,8 @@ async fn main() -> Result<()> {
 
     if let Some(ssid) = &args.wifi {
         let ssid = (!ssid.is_empty()).then_some(ssid.clone());
-        let password = args.password.clone().context(
-            "--wifi needs the hotspot password: pass --password or set INSTA360_WIFI_PASSWORD",
-        )?;
-        tokio::task::spawn_blocking(move || wifi::connect(ssid.as_deref(), &password)).await??;
+        let password = args.password.clone();
+        tokio::task::spawn_blocking(move || join_camera(ssid, password.as_deref())).await??;
         // DHCP needs a moment after association.
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -203,6 +203,30 @@ async fn main() -> Result<()> {
         let _ = p.wait().await;
     }
     Ok(())
+}
+
+/// Joins the hotspot `ssid`, or the strongest camera hotspot if it is `None`.
+/// Blocks until the connection is ready.
+fn join_camera(ssid: Option<String>, password: Option<&str>) -> Result<()> {
+    let ssid = match ssid {
+        Some(ssid) => ssid,
+        None => {
+            info!("scanning for Insta360 hotspots ...");
+            let strongest = wifi::find_cameras()?.into_iter().next();
+            strongest
+                .context(
+                    "no camera hotspot found – enable Wi-Fi on the camera \
+                     (SSID like 'X5 XXXXXX.OSC') or pass the SSID explicitly",
+                )?
+                .ssid
+        }
+    };
+    match wifi_join::join(&ssid, password) {
+        Err(wifi_join::Error::PasswordRequired) => {
+            bail!("'{ssid}' needs the hotspot password: set INSTA360_WIFI_PASSWORD")
+        }
+        result => result.with_context(|| format!("cannot join '{ssid}'")),
+    }
 }
 
 fn spawn_ffplay(codec: video::Codec) -> Result<Child> {
