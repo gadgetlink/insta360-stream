@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Behavior, FakeCamera, STREAM_OTHER, VIDEO_SPS};
 use insta360_stream::client::{Camera, Config, Error, StreamPacket};
@@ -116,6 +116,66 @@ async fn rejected_start_is_an_error() {
         ),
         "unexpected error: {err:?}"
     );
+}
+
+#[tokio::test]
+async fn rejected_start_sends_no_stop() {
+    let mut fake = common::spawn(Behavior {
+        start_code: code::ERROR,
+        ..Default::default()
+    })
+    .await;
+    let (cam, _stream) = connect(&fake).await;
+
+    cam.start_live_stream(None).await.unwrap_err();
+
+    // Once this is answered, the camera has received everything before it.
+    cam.request(cmd::GET_CURRENT_CAPTURE_STATUS, Vec::new())
+        .await
+        .unwrap();
+    while let Ok(command) = fake.commands.try_recv() {
+        assert_ne!(command.code, cmd::STOP_LIVE_STREAM);
+    }
+}
+
+#[tokio::test]
+async fn unanswered_start_is_stopped() {
+    // The client takes this code for a notification, not for the response.
+    let mut fake = common::spawn(Behavior {
+        start_code: code::NOTIFY_CAPTURE_STATUS,
+        ..Default::default()
+    })
+    .await;
+    let (cam, _stream) = connect(&fake).await;
+
+    let err = cam.start_live_stream(None).await.unwrap_err();
+    drop(cam);
+
+    assert!(
+        matches!(err, Error::Timeout(_)),
+        "unexpected error: {err:?}"
+    );
+    fake.expect_command(cmd::STOP_LIVE_STREAM).await;
+}
+
+#[tokio::test]
+async fn unanswered_start_does_not_wait_for_two_timeouts() {
+    let fake = common::spawn(Behavior {
+        start_code: code::NOTIFY_CAPTURE_STATUS,
+        silent_after_start: true,
+        ..Default::default()
+    })
+    .await;
+    let (cam, _stream) = connect(&fake).await;
+
+    let started = Instant::now();
+    let err = cam.start_live_stream(None).await.unwrap_err();
+
+    assert!(
+        matches!(err, Error::Timeout(_)),
+        "unexpected error: {err:?}"
+    );
+    assert!(started.elapsed() < 2 * test_config().request_timeout);
 }
 
 #[tokio::test]

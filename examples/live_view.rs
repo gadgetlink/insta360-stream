@@ -667,7 +667,7 @@ mod tests {
     async fn camera_that_is_silent_at_the_end_is_an_error() {
         let fake = common::spawn(Behavior {
             video_packets: 2,
-            silent_after_video: true,
+            silent_after_start: true,
             ..Default::default()
         })
         .await;

@@ -41,9 +41,9 @@ pub struct Behavior {
     pub video_packets: usize,
     /// Close the connection after the video packets.
     pub close_after_video: bool,
-    /// Keep the connection open after the video packets, but never answer
-    /// again, like a camera that is out of range.
-    pub silent_after_video: bool,
+    /// Keep the connection open after the start and the video packets, but
+    /// never answer again, like a camera that is out of range.
+    pub silent_after_start: bool,
 }
 
 impl Default for Behavior {
@@ -54,7 +54,7 @@ impl Default for Behavior {
             notify_before_start_reply: None,
             video_packets: 10,
             close_after_video: false,
-            silent_after_video: false,
+            silent_after_start: false,
         }
     }
 }
@@ -154,9 +154,9 @@ pub async fn spawn(behavior: Behavior) -> FakeCamera {
                             if behavior.close_after_video {
                                 return;
                             }
-                            if behavior.silent_after_video {
-                                std::future::pending::<()>().await;
-                            }
+                        }
+                        if behavior.silent_after_start {
+                            std::future::pending::<()>().await;
                         }
                         r
                     } else {
