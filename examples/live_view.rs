@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use clap::Parser;
 use tokio::fs::File;
@@ -172,12 +172,11 @@ async fn run(args: Args) -> Result<()> {
         Some(recording) => finish_recording(recording).await,
         None => Ok(()),
     };
-    result?;
-    recorded?;
     if let Some(player) = outputs.player {
         player.finish().await;
     }
-    Ok(())
+    result?;
+    recorded
 }
 
 /// Where the video goes. Each output has its own task and queue, so that one
@@ -372,7 +371,8 @@ impl Player {
 
 /// Passes the running stream on to the outputs until the duration is reached,
 /// the user interrupts, the player is closed, the recording fails or the
-/// connection is lost. Never waits for an output. Does not stop the stream.
+/// connection is lost, which is an error. Never waits for an output. Does not
+/// stop the stream.
 async fn receive(
     args: &Args,
     stream: &mut mpsc::Receiver<StreamPacket>,
@@ -392,12 +392,12 @@ async fn receive(
     let interrupted = tokio::signal::ctrl_c();
     tokio::pin!(interrupted);
 
-    loop {
+    let result = loop {
         tokio::select! {
             pkt = stream.recv() => {
                 let Some(pkt) = pkt else {
                     warn!("connection lost");
-                    break;
+                    break Err(anyhow!("the connection to the camera was lost"));
                 };
                 *stats.subtypes.entry(pkt.subtype).or_default() += 1;
                 if pkt.subtype != args.video_subtype {
@@ -427,14 +427,14 @@ async fn receive(
                             "the output is too slow, recording stopped to avoid gaps in it"
                         ),
                         // `finish_recording` reports the write error.
-                        Err(TrySendError::Closed(_)) => break,
+                        Err(TrySendError::Closed(_)) => break Ok(()),
                     }
                 }
                 if let Some(player) = &mut outputs.player
                     && !player.input.send(&pkt.data)
                 {
                     info!("player closed");
-                    break;
+                    break Ok(());
                 }
             }
             Some(n) = notifications.recv() => {
@@ -443,17 +443,17 @@ async fn receive(
             _ = report.tick() => stats.log(started.elapsed()),
             _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
                 info!("duration reached");
-                break;
+                break Ok(());
             }
             _ = &mut interrupted => {
                 info!("interrupted");
-                break;
+                break Ok(());
             }
         }
-    }
+    };
 
     stats.log(started.elapsed());
-    Ok(())
+    result
 }
 
 /// Joins the hotspot `ssid`, or the strongest camera hotspot if it is `None`.
@@ -613,7 +613,6 @@ mod tests {
     async fn new_recording_replaces_a_longer_old_one() {
         let fake = common::spawn(Behavior {
             video_packets: 2,
-            close_after_video: true,
             ..Default::default()
         })
         .await;
@@ -625,6 +624,25 @@ mod tests {
 
         let expected = [common::VIDEO_SPS, common::VIDEO_P].concat();
         assert_eq!(std::fs::read(&old.0).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn lost_connection_is_an_error_after_saving_the_recording() {
+        let fake = common::spawn(Behavior {
+            video_packets: 2,
+            close_after_video: true,
+            ..Default::default()
+        })
+        .await;
+        let file = OldRecording::create("lost");
+
+        let error = run_with_output(&fake, file.0.to_str().unwrap())
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("connection"), "{error}");
+        let expected = [common::VIDEO_SPS, common::VIDEO_P].concat();
+        assert_eq!(std::fs::read(&file.0).unwrap(), expected);
     }
 
     /// Runs [`receive`] with a stream of `packets` that then stays open.
