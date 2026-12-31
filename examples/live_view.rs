@@ -183,14 +183,15 @@ async fn run(args: Args) -> Result<()> {
         Some(recording) => finish_recording(recording).await,
         None => Ok(()),
     };
-    if let Some(player) = outputs.player {
-        player.finish().await;
-    }
-    first_error([received, recorded, stopped])
+    let played = match outputs.player {
+        Some(player) => player.finish().await,
+        None => Ok(()),
+    };
+    first_error([received, recorded, stopped, played])
 }
 
 /// Returns the first error and logs the others, so that none is hidden.
-fn first_error(results: [Result<()>; 3]) -> Result<()> {
+fn first_error<const N: usize>(results: [Result<()>; N]) -> Result<()> {
     let mut errors = results.into_iter().filter_map(Result::err);
     let Some(first) = errors.next() else {
         return Ok(());
@@ -376,8 +377,8 @@ impl Player {
 
     /// Lets the player show what it already has and close by itself. Ends it
     /// if it does not, or on Ctrl+C. Pictures held back by a pause are not
-    /// shown any more.
-    async fn finish(mut self) {
+    /// shown any more. Fails if mpv did, e.g. because it found no display.
+    async fn finish(mut self) -> Result<()> {
         if self.input.writer.finish().await.is_none() {
             warn!("player did not accept the rest of the video, closing it");
         } else {
@@ -385,34 +386,44 @@ impl Player {
                 status = self.process.wait() => {
                     // 1 to 3 are errors, 4 means ended by a signal.
                     if let Ok(status) = status && matches!(status.code(), Some(1..=3)) {
-                        warn!("mpv failed ({status}), RUST_LOG=debug shows its messages");
+                        bail!("mpv failed ({status})");
                     }
-                    return;
+                    return Ok(());
                 }
                 _ = tokio::time::sleep(FINISH_LIMIT) => info!("player is still open, closing it"),
                 _ = tokio::signal::ctrl_c() => info!("interrupted"),
             }
         }
         let _ = self.process.kill().await;
+        Ok(())
     }
 }
 
 /// Reads the output of mpv and reports each [`PAUSE_KEY`]. Everything else is
-/// logged.
+/// logged, errors as warnings.
 fn watch_pause_keys(output: impl AsyncRead + Unpin + Send + 'static) -> mpsc::Receiver<()> {
     let (sender, keys) = mpsc::channel(16);
     tokio::spawn(async move {
         let mut lines = BufReader::new(output).split(b'\n');
         while let Ok(Some(line)) = lines.next_segment().await {
             let line = String::from_utf8_lossy(&line);
-            if line.trim_end().ends_with(PAUSE_KEY) {
+            let line = line.trim_end();
+            if line.ends_with(PAUSE_KEY) {
                 let _ = sender.try_send(());
+            } else if is_mpv_error(line) {
+                warn!("mpv: {line}");
             } else {
-                debug!("mpv: {}", line.trim_end());
+                debug!("mpv: {line}");
             }
         }
     });
     keys
+}
+
+/// The parts of mpv put their name in front, e.g. "[vo/gpu] Failed ...", and
+/// [`spawn_mpv`] lets them report errors only. The main part has no name.
+fn is_mpv_error(line: &str) -> bool {
+    line.starts_with('[') || line.starts_with("Error")
 }
 
 /// Waits for the next pause key, `None` if the player was closed. Without a
@@ -546,9 +557,10 @@ fn join_camera(ssid: Option<String>, password: Option<&str>) -> Result<()> {
 
 fn spawn_mpv(codec: video::Codec) -> Result<Child> {
     // Only these keys. mpv must not pause by itself, because it would then not
-    // continue at the limit.
+    // continue at the limit. `nonrepeatable`: once per press, however long.
     let keys = format!(
-        "SPACE print-text {PAUSE_KEY}\np print-text {PAUSE_KEY}\n\
+        "SPACE nonrepeatable print-text {PAUSE_KEY}\n\
+         p nonrepeatable print-text {PAUSE_KEY}\n\
          f cycle fullscreen\nq quit\nESC quit\nCLOSE_WIN quit\n"
     );
     Command::new("mpv")
@@ -557,9 +569,11 @@ fn spawn_mpv(codec: video::Codec) -> Result<Child> {
         .arg(format!("--input-conf=memory://{keys}"))
         // Our terminal belongs to the log. `print-text` needs the info level.
         .args(["--input-terminal=no", "--term-status-msg="])
-        .arg("--msg-level=all=warn,cplayer=info")
+        .arg("--msg-level=all=error,cplayer=info")
         // Show each picture at once instead of on a schedule.
         .args(["--profile=low-latency", "--untimed"])
+        // Fail without a display. Other outputs would hang or show nothing.
+        .arg("--vo=gpu-next,gpu")
         // Do not wait for the screen: catching up after a pause would be
         // limited to its refresh rate. Has no effect without Vulkan.
         .arg("--vulkan-swap-mode=mailbox")
@@ -940,7 +954,8 @@ mod tests {
         let started = Instant::now();
         tokio::time::timeout(Duration::from_secs(10), player.finish())
             .await
-            .expect("finish hangs");
+            .expect("finish hangs")
+            .unwrap();
         started.elapsed()
     }
 
@@ -949,6 +964,28 @@ mod tests {
     async fn player_that_stays_open_is_closed() {
         // Like a frozen mpv: does not react to the end of its input.
         assert!(finish_player("sleep", &["60"]).await >= FINISH_LIMIT);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn player_that_fails_is_an_error() {
+        let error = fake_player("sh", &["-c", "exit 2"])
+            .finish()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("mpv failed"), "{error}");
+    }
+
+    #[test]
+    fn mpv_errors_are_recognised() {
+        assert!(is_mpv_error(
+            "[vo/gpu] Failed initializing any suitable GPU context!"
+        ));
+        assert!(is_mpv_error(
+            "Error opening/initializing the selected video_out"
+        ));
+        assert!(!is_mpv_error("VO: [gpu-next] 2656x1328 yuv420p"));
+        assert!(!is_mpv_error("Exiting... (End of file)"));
     }
 
     #[cfg(unix)]
