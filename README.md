@@ -15,8 +15,8 @@ A Rust library for receiving the live preview stream of an **Insta360 X5** over 
 |---|---|
 | Joining the camera's Wi-Fi hotspot (Linux, NetworkManager) | tested on the real X5 |
 | Connection handshake, starting the live preview | tested on the real X5 |
-| Live view via `ffplay` (example program) | tested on the real X5 |
-| Recording the raw stream to a file | tested only against the simulated camera |
+| Live view via `mpv` (example program) | tested on the real X5 |
+| Recording the raw stream to a file | tested on the real X5 |
 | Preview resolutions other than the default | not tested |
 | Long-running sessions (hours) | not tested |
 | Other Insta360 models | not tested |
@@ -39,7 +39,7 @@ Tested on Linux (Fedora). The camera's firmware version was not recorded.
   Wi-Fi on the camera first. The SSID looks like `X5 XXXXXX.OSC`; the password is
   shown in the camera's Wi-Fi settings.
 - Optional: NetworkManager (`nmcli`) for joining the hotspot from the program
-- Optional: `ffmpeg`/`ffplay` for the example program's live view
+- Optional: [`mpv`](https://mpv.io) for the example program's live view
 
 While connected to the camera's hotspot, the computer has no internet access.
 
@@ -81,14 +81,15 @@ The library logs via [`tracing`](https://docs.rs/tracing); install a subscriber
 # only needed the first time
 export INSTA360_WIFI_PASSWORD=<password>
 
-# join the hotspot and show the live preview
+# join the hotspot and show the live preview; space pauses for up to
+# 10 seconds, f switches to fullscreen, q quits
 cargo run --example live_view -- --wifi --play
 
 # record 20 seconds of raw video
 cargo run --example live_view -- --wifi -o x5.h264 --duration 20
 
 # view a recording as an equirectangular panorama
-ffplay -vf v360=dfisheye:e x5.h264
+mpv '--vf=lavfi=[v360=dfisheye:e]' x5.h264
 
 # all options
 cargo run --example live_view -- --help
@@ -196,7 +197,7 @@ been examined.
 cargo test
 ```
 
-The tests in `tests/` and `examples/live_view.rs` need no camera. `tests/client.rs` runs the client
+The tests in `tests/` and `examples/` need no camera. `tests/client.rs` runs the client
 against a simulated camera (`tests/common/mod.rs`) on localhost. They check
 that the client is consistent with the protocol as described above, not that
 the real camera behaves that way.

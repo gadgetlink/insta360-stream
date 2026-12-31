@@ -1,4 +1,8 @@
 /target
 
+# recordings
+*.h264
+*.h265
+
 # local secrets (e.g. INSTA360_WIFI_PASSWORD)
 .env
