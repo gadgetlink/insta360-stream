@@ -13,11 +13,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use clap::Parser;
 use tokio::fs::File;
-use tokio::io::{AsyncWrite, AsyncWriteExt, Stdout};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Stdout};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use insta360_stream::client::{Camera, Config, Response, StreamPacket};
@@ -29,12 +29,19 @@ use insta360_stream::wifi::{self, wifi_join};
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
 mod common;
+#[path = "live_view/pause.rs"]
+mod pause;
+
+use pause::PauseBuffer;
 
 /// How many packets the recording may lag behind: about one minute, 60 MB. On
 /// the X5 one packet is one picture, and it sends 30 per second.
 const RECORDING_QUEUE: usize = 1800;
-/// The same for the player: about two seconds, so that the view stays live.
-const PLAYER_QUEUE: usize = 60;
+/// The same for the player. Short, because a pause cannot hold back pictures
+/// that are already in this queue.
+const PLAYER_QUEUE: usize = 8;
+/// What mpv prints if the user presses a key to pause or continue.
+const PAUSE_KEY: &str = "live_view:pause";
 /// How long to wait at the end for an output that no longer accepts anything,
 /// and for the player to close.
 const FINISH_LIMIT: Duration = Duration::from_secs(2);
@@ -83,7 +90,8 @@ struct Args {
     #[arg(short, long)]
     output: Option<PathBuf>,
 
-    /// Pipe the stream into ffplay.
+    /// Show the stream in mpv. Space pauses for up to 10 seconds, f switches to
+    /// fullscreen, q closes the player and ends the program.
     #[arg(long)]
     play: bool,
 
@@ -316,70 +324,103 @@ async fn finish_recording(recording: Writer) -> Result<()> {
     }
 }
 
-/// Queues video for the player. If the player is too slow or paused, pictures
-/// are dropped up to the next parameter sets, which the X5 sends once per
-/// second. Decoding can start there, so the picture stays clean.
+/// Hands pictures to the player, unless the user has paused it.
 struct PlayerInput {
     writer: Writer,
-    dropping: bool,
+    buffer: PauseBuffer,
 }
 
 impl PlayerInput {
     fn new(output: impl AsyncWrite + Unpin + Send + 'static) -> Self {
         Self {
             writer: Writer::spawn(output, PLAYER_QUEUE),
-            dropping: false,
+            buffer: PauseBuffer::default(),
         }
     }
 
-    /// Returns `false` if the player has been closed.
-    fn send(&mut self, data: &Bytes) -> bool {
-        if self.dropping && video::detect_codec(data).is_none() {
-            return !self.writer.queue.is_closed();
-        }
-        match self.writer.send(data) {
-            Ok(()) => self.dropping = false,
-            Err(TrySendError::Full(_)) => {
-                if !self.dropping {
-                    warn!("player is paused or too slow, dropping pictures");
-                }
-                self.dropping = true;
+    /// Takes a picture that arrived at `now`, and passes on as many as the
+    /// player accepts. Returns `false` if the player has been closed.
+    fn send(&mut self, picture: &Bytes, now: Instant) -> bool {
+        self.buffer.push(picture.clone(), now);
+        while let Some(next) = self.buffer.next() {
+            match self.writer.send(next) {
+                Ok(()) => self.buffer.pop(),
+                Err(TrySendError::Full(_)) => break,
+                Err(TrySendError::Closed(_)) => return false,
             }
-            Err(TrySendError::Closed(_)) => return false,
         }
         true
     }
 }
 
-/// A running ffplay.
+/// A running mpv.
 struct Player {
     process: Child,
     input: PlayerInput,
+    /// One message each time the user wants to pause or continue. Ends when
+    /// the player is closed.
+    pause_keys: mpsc::Receiver<()>,
 }
 
 impl Player {
-    fn spawn(codec: video::Codec) -> Result<Self> {
-        let mut process = spawn_ffplay(codec)?;
+    /// Takes over a process whose stdin and stdout are pipes.
+    fn new(mut process: Child) -> Self {
         let stdin = process.stdin.take().expect("piped stdin");
-        Ok(Self {
+        let stdout = process.stdout.take().expect("piped stdout");
+        Self {
             process,
             input: PlayerInput::new(stdin),
-        })
+            pause_keys: watch_pause_keys(stdout),
+        }
     }
 
-    /// Lets the player show the rest of the video and close by itself. Ends
-    /// it if it does not, e.g. because it is paused, or on Ctrl+C.
+    /// Lets the player show what it already has and close by itself. Ends it
+    /// if it does not, or on Ctrl+C. Pictures held back by a pause are not
+    /// shown any more.
     async fn finish(mut self) {
         if self.input.writer.finish().await.is_none() {
             warn!("player did not accept the rest of the video, closing it");
         } else {
             tokio::select! {
-                _ = self.process.wait() => return,
+                status = self.process.wait() => {
+                    // 1 to 3 are errors, 4 means ended by a signal.
+                    if let Ok(status) = status && matches!(status.code(), Some(1..=3)) {
+                        warn!("mpv failed ({status}), RUST_LOG=debug shows its messages");
+                    }
+                    return;
+                }
                 _ = tokio::time::sleep(FINISH_LIMIT) => info!("player is still open, closing it"),
                 _ = tokio::signal::ctrl_c() => info!("interrupted"),
             }
         }
         let _ = self.process.kill().await;
+    }
+}
+
+/// Reads the output of mpv and reports each [`PAUSE_KEY`]. Everything else is
+/// logged.
+fn watch_pause_keys(output: impl AsyncRead + Unpin + Send + 'static) -> mpsc::Receiver<()> {
+    let (sender, keys) = mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(output).split(b'\n');
+        while let Ok(Some(line)) = lines.next_segment().await {
+            let line = String::from_utf8_lossy(&line);
+            if line.trim_end().ends_with(PAUSE_KEY) {
+                let _ = sender.try_send(());
+            } else {
+                debug!("mpv: {}", line.trim_end());
+            }
+        }
+    });
+    keys
+}
+
+/// Waits for the next pause key, `None` if the player was closed. Without a
+/// player it waits forever.
+async fn next_pause_key(player: Option<&mut Player>) -> Option<()> {
+    match player {
+        Some(player) => player.pause_keys.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -427,7 +468,7 @@ async fn receive(
                             info!("video codec: {c:?} (after {:.1?})", started.elapsed());
                             codec = Some(c);
                             if args.play {
-                                outputs.player = Some(Player::spawn(c)?);
+                                outputs.player = Some(Player::new(spawn_mpv(c)?));
                             }
                         }
                         None => continue,
@@ -445,7 +486,7 @@ async fn receive(
                     }
                 }
                 if let Some(player) = &mut outputs.player
-                    && !player.input.send(&pkt.data)
+                    && !player.input.send(&pkt.data, Instant::now())
                 {
                     info!("player closed");
                     break Ok(());
@@ -453,6 +494,15 @@ async fn receive(
             }
             Some(n) = notifications.recv() => {
                 info!("camera notification {} ({} bytes)", n.code, n.body.len());
+            }
+            key = next_pause_key(outputs.player.as_mut()) => {
+                match (key, &mut outputs.player) {
+                    (Some(()), Some(player)) => player.input.buffer.toggle(),
+                    _ => {
+                        info!("player closed");
+                        break Ok(());
+                    }
+                }
             }
             _ = report.tick() => stats.log(started.elapsed()),
             _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
@@ -494,27 +544,33 @@ fn join_camera(ssid: Option<String>, password: Option<&str>) -> Result<()> {
     }
 }
 
-fn spawn_ffplay(codec: video::Codec) -> Result<Child> {
-    Command::new("ffplay")
-        .args([
-            "-loglevel",
-            "warning",
-            "-fflags",
-            "nobuffer",
-            "-flags",
-            "low_delay",
-        ])
-        // Close at the end of the video, and keep the status line out of our log.
-        .args(["-autoexit", "-nostats"])
-        .args(["-framedrop", "-window_title", "Insta360 X5"])
-        // Show each picture at once instead of on a schedule. Otherwise ffplay
-        // continues after a pause where it stopped and stays behind for good.
-        .args(["-vf", "setpts=0"])
-        .args(["-f", codec.ffmpeg_format(), "-i", "pipe:0"])
+fn spawn_mpv(codec: video::Codec) -> Result<Child> {
+    // Only these keys. mpv must not pause by itself, because it would then not
+    // continue at the limit.
+    let keys = format!(
+        "SPACE print-text {PAUSE_KEY}\np print-text {PAUSE_KEY}\n\
+         f cycle fullscreen\nq quit\nESC quit\nCLOSE_WIN quit\n"
+    );
+    Command::new("mpv")
+        .args(["--no-config", "--no-audio", "--title=Insta360 X5"])
+        .args(["--input-default-bindings=no", "--osc=no"])
+        .arg(format!("--input-conf=memory://{keys}"))
+        // Our terminal belongs to the log. `print-text` needs the info level.
+        .args(["--input-terminal=no", "--term-status-msg="])
+        .arg("--msg-level=all=warn,cplayer=info")
+        // Show each picture at once instead of on a schedule.
+        .args(["--profile=low-latency", "--untimed"])
+        // Do not wait for the screen: catching up after a pause would be
+        // limited to its refresh rate. Has no effect without Vulkan.
+        .arg("--vulkan-swap-mode=mailbox")
+        .arg("--demuxer=lavf")
+        .arg(format!("--demuxer-lavf-format={}", codec.ffmpeg_format()))
+        .arg("-")
         .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .context("failed to start ffplay (is ffmpeg installed?)")
+        .context("failed to start mpv (is it installed?)")
 }
 
 #[derive(Default)]
@@ -751,51 +807,81 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn player_continues_at_the_next_parameter_sets() {
+    async fn player_gets_every_picture_after_a_pause() {
         use tokio::io::AsyncReadExt;
         const SPS: Bytes = Bytes::from_static(common::VIDEO_SPS);
         const P: Bytes = Bytes::from_static(common::VIDEO_P);
-        let (output, mut reader) = tokio::io::duplex(1);
+        let (output, mut reader) = tokio::io::duplex(1000);
         let mut input = PlayerInput::new(output);
+        let now = Instant::now();
 
-        // Nothing is read yet, so the queue fills up.
-        while !input.dropping {
-            assert!(input.send(&P));
-        }
-        // One write in progress at most, the rest waits in the queue.
-        let mut queued = vec![0; PLAYER_QUEUE * P.len()];
-        reader.read_exact(&mut queued).await.unwrap();
+        assert!(input.send(&SPS, now));
+        input.buffer.toggle();
+        assert!(input.send(&P, now));
+        assert!(input.send(&P, now));
+        let mut shown = vec![0; SPS.len()];
+        reader.read_exact(&mut shown).await.unwrap();
+        assert_eq!(shown, SPS);
+        assert!(input.buffer.next().is_none(), "must be paused");
 
-        assert!(input.send(&P));
-        assert!(input.dropping, "must wait for parameter sets");
-        assert!(input.send(&SPS));
-        assert!(input.send(&P));
-        assert!(!input.dropping);
-
-        let reading = async {
-            let mut rest = Vec::new();
-            reader.read_to_end(&mut rest).await.unwrap();
-            rest
-        };
-        let (rest, finished) = tokio::join!(reading, input.writer.finish());
-        finished.unwrap().unwrap();
-        assert_eq!(rest, [SPS, P].concat());
+        input.buffer.toggle();
+        assert!(input.send(&SPS, now));
+        input.writer.finish().await.unwrap().unwrap();
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, [P, P, SPS].concat());
     }
 
     #[tokio::test]
-    async fn closed_player_is_noticed_while_dropping() {
+    async fn closed_player_is_noticed() {
         let (output, reader) = stalled();
         let mut input = PlayerInput::new(output);
-        while !input.dropping {
-            assert!(input.send(&Bytes::from_static(common::VIDEO_P)));
-        }
+        let picture = Bytes::from_static(common::VIDEO_P);
+        let now = Instant::now();
+        assert!(input.send(&picture, now));
 
         drop(reader);
         while !input.writer.task.is_finished() {
             tokio::task::yield_now().await;
         }
 
-        assert!(!input.send(&Bytes::from_static(common::VIDEO_P)));
+        assert!(!input.send(&picture, now));
+    }
+
+    #[tokio::test]
+    async fn pause_keys_are_found_in_the_output_of_the_player() {
+        let output = [
+            b"VO: [gpu]\n",
+            PAUSE_KEY.as_bytes(),
+            b"\nnot UTF-8: \xff\r",
+            PAUSE_KEY.as_bytes(),
+            b"\r\nExiting...\n",
+        ]
+        .concat();
+        let mut keys = watch_pause_keys(std::io::Cursor::new(output));
+        assert_eq!(keys.recv().await, Some(()));
+        assert_eq!(keys.recv().await, Some(()));
+        assert_eq!(keys.recv().await, None, "the player is closed");
+    }
+
+    /// Without video, only the end of its output shows that it is closed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn receive_ends_if_the_player_is_closed_without_video() {
+        let mut outputs = Outputs {
+            recording: None,
+            player: Some(fake_player("true", &[])),
+        };
+        let started = Instant::now();
+        let args = Args::parse_from(["live_view", "--duration", "10"]);
+        let (_stream, mut stream) = mpsc::channel(1);
+        let (_notify, mut notifications) = mpsc::channel(1);
+
+        receive(&args, &mut stream, &mut notifications, &mut outputs)
+            .await
+            .unwrap();
+
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     /// Sends `packets` to an output that accepts `step` bytes at a time with
@@ -834,19 +920,25 @@ mod tests {
         check_slow_output(&[vec![1; 8 * WRITE_CHUNK].into()], WRITE_CHUNK).await;
     }
 
-    /// Starts `program` in place of ffplay and measures how long
-    /// [`Player::finish`] takes.
+    /// Starts `program` in place of mpv.
     #[cfg(unix)]
-    async fn finish_player(program: &str, args: &[&str]) -> Duration {
-        let mut process = Command::new(program)
+    fn fake_player(program: &str, args: &[&str]) -> Player {
+        let process = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let input = PlayerInput::new(process.stdin.take().unwrap());
+        Player::new(process)
+    }
+
+    /// Measures how long [`Player::finish`] takes with `program`.
+    #[cfg(unix)]
+    async fn finish_player(program: &str, args: &[&str]) -> Duration {
+        let player = fake_player(program, args);
         let started = Instant::now();
-        tokio::time::timeout(Duration::from_secs(10), Player { process, input }.finish())
+        tokio::time::timeout(Duration::from_secs(10), player.finish())
             .await
             .expect("finish hangs");
         started.elapsed()
@@ -855,7 +947,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn player_that_stays_open_is_closed() {
-        // Like a paused ffplay: does not react to the end of its input.
+        // Like a frozen mpv: does not react to the end of its input.
         assert!(finish_player("sleep", &["60"]).await >= FINISH_LIMIT);
     }
 
