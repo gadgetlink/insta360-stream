@@ -145,7 +145,7 @@ mod tests {
         /// pictures for each of them.
         fn receive(&mut self, count: u32, speed: u32) {
             for _ in 0..count {
-                let nal = if self.sent % 10 == 0 {
+                let nal = if self.sent.is_multiple_of(10) {
                     VIDEO_SPS
                 } else {
                     VIDEO_P
