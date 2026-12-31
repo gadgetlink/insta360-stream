@@ -63,6 +63,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// video encoder. With ~80 ms between them it works.
 pub const COMMAND_PACING: Duration = Duration::from_millis(80);
 
+/// How long to wait for the answer to the `STOP_LIVE_STREAM` that follows an
+/// unanswered `START_LIVE_STREAM`. The X5 needs up to 0.4 s.
+const STOP_AFTER_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Everything that can go wrong in this module.
 ///
 /// Callers can `match` on the variants to react differently, e.g. retry on
@@ -370,7 +374,11 @@ impl Camera {
     /// within milliseconds.
     ///
     /// Errors: [`Error::Rejected`] if the camera refuses (e.g. unsupported
-    /// parameters), plus the errors of [`Camera::request_raw`].
+    /// parameters), plus the errors of [`Camera::request_raw`]. If the camera
+    /// does not answer `START_LIVE_STREAM` in time, it may be streaming all
+    /// the same. `STOP_LIVE_STREAM` is then sent before [`Error::Timeout`] is
+    /// returned, which takes up to one second longer. Whether it has worked
+    /// is not reported.
     pub async fn start_live_stream(&self, params: Option<&StartLiveStream>) -> Result<()> {
         // A status query first – this mirrors the app, which never sends
         // START_LIVE_STREAM as the very first command. Its result is only
@@ -388,13 +396,30 @@ impl Camera {
         // `None` → empty body (`unwrap_or_default` gives an empty Vec).
         let body = params.map(|p| p.encode()).unwrap_or_default();
         debug!("START_LIVE_STREAM body {body:02x?}");
-        self.request(cmd::START_LIVE_STREAM, body).await?;
+        let started = self.request(cmd::START_LIVE_STREAM, body).await;
+        if let Err(Error::Timeout(_)) = started {
+            self.stop_after_timeout().await;
+        }
+        started?;
         // If the connection died right after the OK, this fails. That is not
         // an error of the start itself: already received packets are still
         // in the stream channel, and its end (`None`) reports the disconnect.
         let _ = self.ctrl.send(Control::SetStreaming(true)).await;
         info!("live stream started");
         Ok(())
+    }
+
+    /// Sends `STOP_LIVE_STREAM` after a start that was not answered. Waits
+    /// for the answer, but only briefly: if the caller drops the handle right
+    /// after the error, the command could otherwise get lost.
+    async fn stop_after_timeout(&self) {
+        let limit = STOP_AFTER_TIMEOUT.min(self.config.request_timeout);
+        debug!("start was not answered, stopping the stream");
+        match timeout(limit, self.stop_live_stream()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => debug!("stopping failed: {e}"),
+            Err(_) => debug!("the stop was not answered either"),
+        }
     }
 
     /// Stops the live preview.
