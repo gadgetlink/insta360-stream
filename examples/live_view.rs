@@ -150,7 +150,7 @@ async fn run(args: Args) -> Result<()> {
         })?;
 
     // Before the stream starts, so that a wrong path cannot interrupt it.
-    let recording = match &args.output {
+    let target = match &args.output {
         Some(path) => Some(RecordingTarget::open(path).await?),
         None => None,
     };
@@ -164,14 +164,11 @@ async fn run(args: Args) -> Result<()> {
         .await?;
 
     // Stop the stream in any case, also after an error.
-    let mut outputs = Outputs::default();
-    let received = async {
-        if let Some(target) = recording {
-            outputs.recording = Some(target.start().await?);
-        }
-        receive(&args, &mut stream, &mut notifications, &mut outputs).await
-    }
-    .await;
+    let mut outputs = Outputs {
+        target,
+        ..Default::default()
+    };
+    let received = receive(&args, &mut stream, &mut notifications, &mut outputs).await;
     // The library needs about 10 s to notice that the camera is gone. If the
     // duration ends before that, only the missing answer shows it.
     let stopped = cam
@@ -206,8 +203,10 @@ fn first_error<const N: usize>(results: [Result<()>; N]) -> Result<()> {
 /// that does not accept data holds up neither the other nor the main loop.
 #[derive(Default)]
 struct Outputs {
+    /// Where to record. [`receive`] starts the recording from it.
+    target: Option<RecordingTarget>,
+    /// Both are started by [`receive`] as soon as the codec is known.
     recording: Option<Writer>,
-    /// Started by [`receive`] as soon as the codec is known.
     player: Option<Player>,
 }
 
@@ -219,8 +218,8 @@ enum RecordingTarget {
 
 impl RecordingTarget {
     /// Opens the file, or stdout for "-". An existing file keeps its content
-    /// until [`start`](Self::start): if the stream cannot be started, an old
-    /// recording is not lost.
+    /// until [`start`](Self::start): if no video arrives, an old recording is
+    /// not lost.
     async fn open(path: &Path) -> Result<Self> {
         if path.as_os_str() == "-" {
             return Ok(Self::Stdout(tokio::io::stdout()));
@@ -437,8 +436,8 @@ async fn next_pause_key(player: Option<&mut Player>) -> Option<()> {
 
 /// Passes the running stream on to the outputs until the duration is reached,
 /// the user interrupts, the player is closed, the recording fails or the
-/// connection is lost, which is an error. Never waits for an output. Does not
-/// stop the stream.
+/// connection is lost. The latter is an error, and so is a duration without
+/// any video. Never waits for an output. Does not stop the stream.
 async fn receive(
     args: &Args,
     stream: &mut mpsc::Receiver<StreamPacket>,
@@ -481,6 +480,9 @@ async fn receive(
                             if args.play {
                                 outputs.player = Some(Player::new(spawn_mpv(c)?));
                             }
+                            if let Some(target) = outputs.target.take() {
+                                outputs.recording = Some(target.start().await?);
+                            }
                         }
                         None => continue,
                     }
@@ -518,10 +520,16 @@ async fn receive(
             _ = report.tick() => stats.log(started.elapsed()),
             _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
                 info!("duration reached");
-                break Ok(());
+                break match codec {
+                    Some(_) => Ok(()),
+                    None => Err(anyhow!(stats.no_video(args.video_subtype))),
+                };
             }
             _ = &mut interrupted => {
                 info!("interrupted");
+                if codec.is_none() {
+                    warn!("{}", stats.no_video(args.video_subtype));
+                }
                 break Ok(());
             }
         }
@@ -594,6 +602,21 @@ struct Stats {
 }
 
 impl Stats {
+    /// Explains why there was no video with the subtype `wanted`.
+    fn no_video(&self, wanted: u8) -> String {
+        if self.subtypes.contains_key(&wanted) {
+            return format!("no video received: no parameter sets in subtype 0x{wanted:02x}");
+        }
+        if self.subtypes.is_empty() {
+            return "no video received".to_owned();
+        }
+        let others: Vec<String> = self.subtypes.keys().map(|t| format!("0x{t:02x}")).collect();
+        format!(
+            "no video received: no packets with subtype 0x{wanted:02x}, only with {}",
+            others.join(", ")
+        )
+    }
+
     fn log(&self, elapsed: Duration) {
         let secs = elapsed.as_secs_f64().max(0.001);
         let types: Vec<String> = self
@@ -753,6 +776,40 @@ mod tests {
         assert_eq!(std::fs::read(&file.0).unwrap(), expected);
     }
 
+    #[tokio::test]
+    async fn missing_video_is_an_error_and_keeps_the_old_recording() {
+        let mut fake = common::spawn(Behavior {
+            video_packets: 0,
+            ..Default::default()
+        })
+        .await;
+        let old = OldRecording::create("no-video");
+
+        let error = run_with_duration(&fake, old.0.to_str().unwrap(), "1")
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "no video received");
+        assert_eq!(std::fs::read(&old.0).unwrap(), [0xaa; 1000]);
+        fake.expect_command(cmd::STOP_LIVE_STREAM).await;
+    }
+
+    #[tokio::test]
+    async fn wrong_video_subtype_is_named_in_the_error() {
+        let fake = common::spawn(Behavior::default()).await;
+        let addr = fake.addr.to_string();
+        let args = ["live_view", "--duration", "1", "--video-subtype", "0x99"];
+
+        let error = run(Args::parse_from(args.into_iter().chain(["--addr", &addr])))
+            .await
+            .unwrap_err()
+            .to_string();
+
+        for subtype in ["0x99", "0x20"] {
+            assert!(error.contains(subtype), "{error}");
+        }
+    }
+
     #[test]
     fn first_error_is_returned() {
         assert!(first_error([Ok(()), Ok(()), Ok(())]).is_ok());
@@ -794,7 +851,7 @@ mod tests {
         let (output, _reader) = stalled();
         let mut outputs = Outputs {
             recording: Some(Writer::spawn(output, RECORDING_QUEUE)),
-            player: None,
+            ..Default::default()
         };
 
         receive_packets(&mut outputs, 100).await.unwrap();
@@ -810,7 +867,7 @@ mod tests {
         let (output, _reader) = stalled();
         let mut outputs = Outputs {
             recording: Some(Writer::spawn(output, RECORDING_QUEUE)),
-            player: None,
+            ..Default::default()
         };
 
         let error = receive_packets(&mut outputs, RECORDING_QUEUE + 10)
@@ -883,8 +940,8 @@ mod tests {
     #[tokio::test]
     async fn receive_ends_if_the_player_is_closed_without_video() {
         let mut outputs = Outputs {
-            recording: None,
             player: Some(fake_player("true", &[])),
+            ..Default::default()
         };
         let started = Instant::now();
         let args = Args::parse_from(["live_view", "--duration", "10"]);
