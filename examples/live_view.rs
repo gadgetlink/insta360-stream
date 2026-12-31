@@ -157,16 +157,19 @@ async fn run(args: Args) -> Result<()> {
 
     // Stop the stream in any case, also after an error.
     let mut outputs = Outputs::default();
-    let result = async {
+    let received = async {
         if let Some(target) = recording {
             outputs.recording = Some(target.start().await?);
         }
         receive(&args, &mut stream, &mut notifications, &mut outputs).await
     }
     .await;
-    if let Err(e) = cam.stop_live_stream().await {
-        warn!("stopping live stream failed: {e}");
-    }
+    // The library needs about 10 s to notice that the camera is gone. If the
+    // duration ends before that, only the missing answer shows it.
+    let stopped = cam
+        .stop_live_stream()
+        .await
+        .context("the camera did not confirm the stop, the end of the video may be missing");
 
     let recorded = match outputs.recording {
         Some(recording) => finish_recording(recording).await,
@@ -175,8 +178,19 @@ async fn run(args: Args) -> Result<()> {
     if let Some(player) = outputs.player {
         player.finish().await;
     }
-    result?;
-    recorded
+    first_error([received, recorded, stopped])
+}
+
+/// Returns the first error and logs the others, so that none is hidden.
+fn first_error(results: [Result<()>; 3]) -> Result<()> {
+    let mut errors = results.into_iter().filter_map(Result::err);
+    let Some(first) = errors.next() else {
+        return Ok(());
+    };
+    for error in errors {
+        warn!("{error:#}");
+    }
+    Err(first)
 }
 
 /// Where the video goes. Each output has its own task and queue, so that one
@@ -535,14 +549,18 @@ mod tests {
     use insta360_stream::protocol::{cmd, code};
 
     async fn run_with_output(fake: &FakeCamera, output: &str) -> Result<()> {
-        let addr = fake.addr.to_string();
         // The duration only protects the tests from running forever.
+        run_with_duration(fake, output, "5").await
+    }
+
+    async fn run_with_duration(fake: &FakeCamera, output: &str, seconds: &str) -> Result<()> {
+        let addr = fake.addr.to_string();
         run(Args::parse_from([
             "live_view",
             "--addr",
             &addr,
             "--duration",
-            "5",
+            seconds,
             "-o",
             output,
         ]))
@@ -643,6 +661,33 @@ mod tests {
         assert!(error.to_string().contains("connection"), "{error}");
         let expected = [common::VIDEO_SPS, common::VIDEO_P].concat();
         assert_eq!(std::fs::read(&file.0).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn camera_that_is_silent_at_the_end_is_an_error() {
+        let fake = common::spawn(Behavior {
+            video_packets: 2,
+            silent_after_video: true,
+            ..Default::default()
+        })
+        .await;
+        let file = OldRecording::create("silent");
+
+        // The duration ends before the library notices the lost connection.
+        let error = run_with_duration(&fake, file.0.to_str().unwrap(), "1")
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("may be missing"), "{error}");
+        let expected = [common::VIDEO_SPS, common::VIDEO_P].concat();
+        assert_eq!(std::fs::read(&file.0).unwrap(), expected);
+    }
+
+    #[test]
+    fn first_error_is_returned() {
+        assert!(first_error([Ok(()), Ok(()), Ok(())]).is_ok());
+        let error = first_error([Ok(()), Err(anyhow!("a")), Err(anyhow!("b"))]).unwrap_err();
+        assert_eq!(error.to_string(), "a");
     }
 
     /// Runs [`receive`] with a stream of `packets` that then stays open.
