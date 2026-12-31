@@ -15,8 +15,8 @@ A Rust library for receiving the live preview stream of an **Insta360 X5** over 
 |---|---|
 | Joining the camera's Wi-Fi hotspot (Linux, NetworkManager) | tested on the real X5 |
 | Connection handshake, starting the live preview | tested on the real X5 |
-| Live view via `mpv` (example program) | tested only against the simulated camera |
-| Recording the raw stream to a file | tested only against the simulated camera |
+| Live view via `mpv` (example program) | tested on the real X5 |
+| Recording the raw stream to a file | tested on the real X5 |
 | Preview resolutions other than the default | not tested |
 | Long-running sessions (hours) | not tested |
 | Other Insta360 models | not tested |
